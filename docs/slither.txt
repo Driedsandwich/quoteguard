@@ -1,0 +1,8 @@
+Slither 0.11.6
+
+slither . --compile-force-framework foundry --filter-paths '(^|/)(lib|test)(/|$)'
+
+'forge clean' running (repo root)
+'forge config --json' running
+'forge build --build-info --deny never --skip ./test/** ./script/** --force' running (repo root)
+INFO:Slither:. analyzed (13 contracts with 102 detectors), 0 result(s) found

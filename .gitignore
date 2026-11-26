@@ -1,0 +1,8 @@
+.env
+.env.*
+!config/env.sample
+broadcast/
+cache/
+lib/
+node_modules/
+out/

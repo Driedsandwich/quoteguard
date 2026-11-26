@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {IReactive} from "reactive-lib/interfaces/IReactive.sol";
+import {PricePool} from "../src/PricePool.sol";
+import {QuoteBook} from "../src/QuoteBook.sol";
+import {QuoteGuardReactive} from "../src/QuoteGuardReactive.sol";
+import {QuoteMath} from "../src/QuoteMath.sol";
+
+contract MockBilling {
+    error OutstandingDebt(address beneficiary);
+    mapping(address => uint256) public debt;
+
+    function setDebt(address beneficiary, uint256 amount) external {
+        debt[beneficiary] = amount;
+    }
+
+    receive() external payable {
+        uint256 due = debt[msg.sender];
+        debt[msg.sender] = msg.value < due ? due - msg.value : 0;
+    }
+
+    function requirePaid(address beneficiary) internal view {
+        if (debt[beneficiary] != 0) revert OutstandingDebt(beneficiary);
+    }
+}
+
+contract MockService is MockBilling {
+    struct Filter {
+        uint256 chain;
+        address source;
+        uint256 topic0;
+        uint256 topic1;
+        uint256 topic2;
+        uint256 topic3;
+    }
+
+    mapping(address => uint256) public count;
+    mapping(address => mapping(uint256 => Filter)) private filters;
+
+    function subscribe(uint256 chain, address source, uint256 t0, uint256 t1, uint256 t2, uint256 t3) external {
+        filters[msg.sender][count[msg.sender]++] = Filter(chain, source, t0, t1, t2, t3);
+    }
+
+    function filter(address subscriber, uint256 index) external view returns (Filter memory) {
+        return filters[subscriber][index];
+    }
+
+    function dispatch(address subscriber, IReactive reactVm, IReactive.LogRecord memory log) external {
+        requirePaid(subscriber);
+        reactVm.react(log);
+    }
+}
+
+contract MockProxy is MockBilling {
+    function deliver(address destination, uint64 limit, bytes memory payload, address deployer) external {
+        requirePaid(destination);
+        require(payload.length >= 36);
+        assembly ("memory-safe") { mstore(add(payload, 36), deployer) }
+        (bool success, bytes memory result) = destination.call{gas: limit}(payload);
+        if (!success) {
+            assembly ("memory-safe") { revert(add(result, 32), mload(result)) }
+        }
+    }
+}
+
+abstract contract Fixture is Test {
+    address internal constant PINNED_SERVICE = 0x0000000000000000000000000000000000fffFfF;
+    address internal constant CONFIG_SYSTEM = 0x8888888888888888888888888888888888888888;
+    address internal constant PROXY = 0x775c9B990ADe401060B78D0e98684eEf8d2466C1;
+    address internal constant RVM_ID = address(0xA11CE);
+    address internal constant MAKER = address(0xB0B);
+    address internal constant TAKER = address(0xCAFE);
+    bytes32 internal constant CALLBACK = keccak256("Callback(uint256,address,uint64,bytes)");
+    bytes32 internal constant SNAPSHOT =
+        keccak256("OrderSnapshot(uint256,address,uint8,bool,bool,uint128,uint16,bool,uint64)");
+    bytes32 internal constant PRICE = keccak256("Price(uint256,uint256)");
+    bytes32 internal constant PROTECTION =
+        keccak256("Protection(uint256,uint256,bytes32,uint8,uint8,uint128,uint128,uint64)");
+    bytes32 internal constant ORIGIN_HASH = bytes32(uint256(0x1234));
+    uint256 internal constant IGNORE = 0xa65f96fc951c35ead38878e0f0b7a3c744a6f5ccc1476b313353ce31712313ad;
+
+    PricePool internal pool;
+    QuoteBook internal book;
+    QuoteGuardReactive internal network;
+    QuoteGuardReactive internal mirror;
+    MockService internal service = MockService(payable(PINNED_SERVICE));
+    MockProxy internal proxy = MockProxy(payable(PROXY));
+
+    function setUp() public virtual {
+        vm.etch(PROXY, address(new MockProxy()).code);
+        pool = new PricePool(address(this));
+        vm.prank(RVM_ID);
+        book = new QuoteBook(PROXY);
+        mirror = new QuoteGuardReactive(address(pool), address(book), CONFIG_SYSTEM);
+        vm.etch(PINNED_SERVICE, address(new MockService()).code);
+        network = new QuoteGuardReactive(address(pool), address(book), CONFIG_SYSTEM);
+        fundTrader(MAKER);
+        fundTrader(TAKER);
+    }
+
+    function fundTrader(address actor) internal {
+        vm.startPrank(actor);
+        book.baseToken().claim();
+        book.quoteToken().claim();
+        book.baseToken().approve(address(book), type(uint256).max);
+        book.quoteToken().approve(address(book), type(uint256).max);
+        vm.stopPrank();
+    }
+
+    function orderLog(uint256 id) internal view returns (IReactive.LogRecord memory log) {
+        QuoteBook.Order memory order = book.getOrder(id);
+        log.chain_id = 1301;
+        log._contract = address(book);
+        log.topic_0 = uint256(SNAPSHOT);
+        log.topic_1 = id;
+        log.topic_2 = uint256(uint160(order.maker));
+        log.topic_3 = order.slot;
+        log.data = abi.encode(
+            order.status == QuoteBook.Status.Open,
+            order.isBid,
+            order.price,
+            order.limitBps,
+            order.autoReprice,
+            order.revision
+        );
+    }
+
+    function priceLog(uint256 referencePrice, uint256 seq) internal view returns (IReactive.LogRecord memory log) {
+        log.chain_id = 84532;
+        log._contract = address(pool);
+        log.topic_0 = uint256(PRICE);
+        log.data = abi.encode(referencePrice, seq);
+        log.block_number = block.number;
+        log.tx_hash = uint256(ORIGIN_HASH);
+    }
+
+    function place(bool bid, uint128 price, uint128 quantity, uint16 bps, bool reprice) internal returns (uint256) {
+        vm.prank(MAKER);
+        return book.place(bid, price, quantity, bps, reprice);
+    }
+
+    function reaction(IReactive.LogRecord memory log) internal returns (Vm.Log[] memory) {
+        vm.recordLogs();
+        service.dispatch(address(network), mirror, log);
+        return vm.getRecordedLogs();
+    }
+
+    function verifyCallback(Vm.Log memory log) internal view returns (uint64 limit, bytes memory payload) {
+        assertEq(log.emitter, address(mirror));
+        assertEq(log.topics[0], CALLBACK);
+        assertEq(uint256(log.topics[1]), 1301);
+        assertEq(address(uint160(uint256(log.topics[2]))), address(book));
+        limit = uint64(uint256(log.topics[3]));
+        payload = abi.decode(log.data, (bytes));
+    }
+
+    function deliver(Vm.Log memory log) internal {
+        (uint64 limit, bytes memory payload) = verifyCallback(log);
+        proxy.deliver(address(book), limit, payload, RVM_ID);
+    }
+
+    function syncOrder(uint256 id) internal {
+        Vm.Log[] memory logs = reaction(orderLog(id));
+        assertEq(logs.length, 1);
+        deliver(logs[0]);
+        assertTrue(book.getOrder(id).mirrored);
+    }
+}
+
+contract QuoteGuardTest is Fixture {
+    function testDeploymentConfigMatchesTestnetsAndProxy() public view {
+        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/config/chains.json"));
+        assertEq(vm.parseJsonUint(json, ".destinations.baseSepolia.chainId"), 84532);
+        assertEq(vm.parseJsonUint(json, ".destinations.unichainSepolia.chainId"), 1301);
+        assertEq(vm.parseJsonUint(json, ".reactive.chainId"), 5318007);
+        assertEq(vm.parseJsonAddress(json, ".destinations.unichainSepolia.callbackProxy"), PROXY);
+        assertEq(vm.parseJsonAddress(json, ".reactive.systemContract"), CONFIG_SYSTEM);
+    }
+
+    function testSubscriptionsAreExactAndOnlyOnNetwork() public view {
+        assertFalse(network.isReactiveVm());
+        assertTrue(mirror.isReactiveVm());
+        assertEq(network.billingService(), PINNED_SERVICE);
+        assertEq(service.count(address(network)), 2);
+        assertEq(service.count(address(mirror)), 0);
+        MockService.Filter memory a = service.filter(address(network), 0);
+        MockService.Filter memory b = service.filter(address(network), 1);
+        assertEq(a.chain, 84532);
+        assertEq(a.source, address(pool));
+        assertEq(a.topic0, uint256(PRICE));
+        assertEq(b.chain, 1301);
+        assertEq(b.source, address(book));
+        assertEq(b.topic0, uint256(SNAPSHOT));
+        assertEq(a.topic1, IGNORE);
+        assertEq(a.topic2, IGNORE);
+        assertEq(a.topic3, IGNORE);
+        assertEq(b.topic1, IGNORE);
+        assertEq(b.topic2, IGNORE);
+        assertEq(b.topic3, IGNORE);
+    }
+
+    function testConfiguredSystemFallback() public {
+        vm.etch(PINNED_SERVICE, "");
+        vm.etch(CONFIG_SYSTEM, address(new MockService()).code);
+        QuoteGuardReactive fallbackGuard = new QuoteGuardReactive(address(pool), address(book), CONFIG_SYSTEM);
+        assertFalse(fallbackGuard.isReactiveVm());
+        assertEq(fallbackGuard.billingService(), CONFIG_SYSTEM);
+        assertEq(MockService(payable(CONFIG_SYSTEM)).count(address(fallbackGuard)), 2);
+    }
+
+    function testReactOutsideVmReverts() public {
+        vm.expectRevert(bytes("VM only"));
+        network.react(priceLog(90, 1));
+    }
+
+    function testRejectsWrongChainEmitterTopicAndBadPriceRecord() public {
+        IReactive.LogRecord memory log = priceLog(80, 1);
+        log.chain_id = 1;
+        assertEq(reaction(log).length, 0);
+        log.chain_id = 84532;
+        log._contract = TAKER;
+        assertEq(reaction(log).length, 0);
+        log._contract = address(pool);
+        log.topic_0 = 0;
+        assertEq(reaction(log).length, 0);
+        log.topic_0 = uint256(PRICE);
+        log.data = hex"00";
+        assertEq(reaction(log).length, 0);
+        assertEq(reaction(priceLog(0, 1)).length, 0);
+        assertEq(reaction(priceLog(uint256(type(uint128).max) + 1, 1)).length, 0);
+        assertEq(mirror.lastSeq(), 0);
+    }
+
+    function testPoolEnforcesWriterSequenceAndPositiveChange() public {
+        vm.prank(TAKER);
+        vm.expectRevert(PricePool.Unauthorized.selector);
+        pool.updatePrice(40, 1);
+        vm.expectRevert(PricePool.UnexpectedSequence.selector);
+        pool.updatePrice(40, 2);
+        vm.expectRevert(PricePool.InvalidPrice.selector);
+        pool.updatePrice(0, 1);
+        vm.expectRevert(PricePool.InvalidPrice.selector);
+        pool.updatePrice(100, 1);
+        assertEq(pool.seq(), 0);
+    }
+
+    function testBoundaryIsStrictAndAdverseForEachSide() public pure {
+        assertFalse(QuoteMath.breached(true, 101, 100, 100));
+        assertFalse(QuoteMath.breached(false, 99, 100, 100));
+        assertTrue(QuoteMath.breached(true, 102, 100, 100));
+        assertTrue(QuoteMath.breached(false, 98, 100, 100));
+        assertFalse(QuoteMath.breached(true, 1, 100, 0));
+        assertFalse(QuoteMath.breached(false, 1000, 100, 0));
+        assertFalse(QuoteMath.breached(true, 100, 100, 0));
+        assertFalse(QuoteMath.breached(true, 102, 101, 100));
+        assertTrue(QuoteMath.breached(true, 102, 101, 98));
+        assertTrue(QuoteMath.breached(true, type(uint128).max, 1, 10_000));
+    }
+
+    function testFuzzDeviationUsesExactCrossMultiplication(bool bid, uint128 quote, uint128 ref, uint16 bps)
+        public
+        pure
+    {
+        vm.assume(ref != 0 && bps <= 10_000);
+        int256 signedDelta = int256(uint256(quote)) - int256(uint256(ref));
+        if (!bid) signedDelta = -signedDelta;
+        assertEq(QuoteMath.breached(bid, quote, ref, bps), signedDelta * 10_000 > int256(uint256(ref) * bps));
+    }
+
+    function testCompletePriceEventToCancelAndRefund() public {
+        uint256 id = place(false, 100, 3, 100, false);
+        syncOrder(id);
+        uint256 afterEscrow = book.baseToken().balanceOf(MAKER);
+        vm.recordLogs();
+        pool.updatePrice(120, 1);
+        Vm.Log memory eventLog = vm.getRecordedLogs()[0];
+        IReactive.LogRecord memory log = priceLog(120, 1);
+        log._contract = eventLog.emitter;
+        log.topic_0 = uint256(eventLog.topics[0]);
+        log.data = eventLog.data;
+        Vm.Log[] memory calls = reaction(log);
+        assertEq(calls.length, 2);
+        (uint64 limit, bytes memory payload) = verifyCallback(calls[1]);
+        assertEq(limit, 150_000);
+        assertEq(payload, abi.encodeCall(QuoteBook.cancel, (address(0), id, 1, 120, 1, ORIGIN_HASH)));
+        deliver(calls[1]);
+        assertEq(uint256(book.getOrder(id).status), uint256(QuoteBook.Status.Cancelled));
+        assertEq(book.baseToken().balanceOf(MAKER), afterEscrow + 3);
+        vm.prank(TAKER);
+        vm.expectRevert(QuoteBook.OrderInactive.selector);
+        book.fill(id, 1, 100);
+    }
+
+    function testBidRepriceReturnsExcessAndNewQuoteSettles() public {
+        uint256 id = place(true, 100, 3, 100, true);
+        syncOrder(id);
+        uint256 beforeRefund = book.quoteToken().balanceOf(MAKER);
+        deliver(reaction(priceLog(80, 1))[1]);
+        QuoteBook.Order memory order = book.getOrder(id);
+        assertEq(order.price, 80);
+        assertEq(order.revision, 2);
+        assertEq(book.quoteToken().balanceOf(MAKER), beforeRefund + 60);
+        vm.prank(TAKER);
+        vm.expectRevert(QuoteBook.QuoteChanged.selector);
+        book.fill(id, 1, 100);
+        vm.prank(TAKER);
+        book.fill(id, 2, 80);
+        assertEq(book.baseToken().balanceOf(MAKER), 1_000_003);
+        assertEq(book.quoteToken().balanceOf(TAKER), 1_000_240);
+        assertEq(book.quoteToken().balanceOf(address(book)), 0);
+    }
+
+    function testAskRepriceRejectsOldPriceEvenWithNewRevision() public {
+        uint256 id = place(false, 100, 2, 100, true);
+        syncOrder(id);
+        deliver(reaction(priceLog(130, 1))[1]);
+        vm.prank(TAKER);
+        vm.expectRevert(QuoteBook.QuoteChanged.selector);
+        book.fill(id, 2, 100);
+        vm.prank(TAKER);
+        book.fill(id, 2, 130);
+        assertEq(book.quoteToken().balanceOf(MAKER), 1_000_260);
+        assertEq(book.baseToken().balanceOf(TAKER), 1_000_002);
+    }
+
+    function testFillBeforeCallbackIsReportedInactive() public {
+        uint256 id = place(false, 100, 2, 100, false);
+        syncOrder(id);
+        Vm.Log memory callbackLog = reaction(priceLog(120, 1))[1];
+        vm.prank(TAKER);
+        book.fill(id, 1, 100);
+        vm.recordLogs();
+        deliver(callbackLog);
+        Vm.Log memory protection = vm.getRecordedLogs()[0];
+        assertEq(protection.topics[0], PROTECTION);
+        (, QuoteBook.Outcome outcome,,,) =
+            abi.decode(protection.data, (QuoteBook.Action, QuoteBook.Outcome, uint128, uint128, uint64));
+        assertEq(uint256(outcome), uint256(QuoteBook.Outcome.Inactive));
+        assertEq(uint256(book.getOrder(id).status), uint256(QuoteBook.Status.Filled));
+        assertEq(book.baseToken().balanceOf(TAKER), 1_000_002);
+    }
+
+    function testCallbackRequiresProxyAndRvmIdForBothActionsAndAck() public {
+        vm.expectRevert(bytes("Authorized sender only"));
+        book.cancel(RVM_ID, 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(bytes("Authorized sender only"));
+        book.reprice(RVM_ID, 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(bytes("Authorized sender only"));
+        book.acknowledge(RVM_ID, 1);
+        vm.startPrank(PROXY);
+        vm.expectRevert(bytes("Authorized RVM ID only"));
+        book.cancel(TAKER, 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(bytes("Authorized RVM ID only"));
+        book.reprice(TAKER, 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(bytes("Authorized RVM ID only"));
+        book.acknowledge(TAKER, 1);
+        vm.stopPrank();
+    }
+
+    function testCallbackRevalidatesLimitAndSettings() public {
+        uint256 id = place(false, 99, 2, 100, false);
+        vm.startPrank(PROXY);
+        book.cancel(RVM_ID, id, 1, 100, 1, ORIGIN_HASH);
+        book.reprice(RVM_ID, id, 1, 150, 1, ORIGIN_HASH);
+        book.cancel(RVM_ID, id, 1, 0, 1, ORIGIN_HASH);
+        book.cancel(RVM_ID, id, 2, 150, 1, ORIGIN_HASH);
+        vm.stopPrank();
+        assertEq(uint256(book.getOrder(id).status), uint256(QuoteBook.Status.Open));
+        assertEq(book.getOrder(id).referenceSeq, 0);
+    }
+
+    function testReorderedRepriceReevaluatesNewRevisionAgainstLatestReference() public {
+        uint256 id = place(false, 100, 2, 100, true);
+        syncOrder(id);
+        Vm.Log memory oldCall = reaction(priceLog(120, 1))[1];
+        Vm.Log memory newCall = reaction(priceLog(150, 2))[1];
+        deliver(oldCall);
+        deliver(newCall); // Old revision in the original request for seq 2.
+        assertEq(book.getOrder(id).price, 120);
+        deliver(reaction(orderLog(id))[1]); // Seq 2 against the new revision.
+        assertEq(book.getOrder(id).price, 150);
+        deliver(oldCall);
+        assertEq(book.getOrder(id).price, 150);
+        assertEq(reaction(priceLog(200, 1)).length, 0);
+        assertEq(reaction(priceLog(200, 2)).length, 0);
+    }
+
+    function testLateOrderEvaluatesExistingPriceAndOldSlotCannotResurrect() public {
+        uint256 first = place(false, 100, 1, 100, false);
+        IReactive.LogRecord memory old = orderLog(first);
+        vm.prank(MAKER);
+        book.cancelOwn(first);
+        reaction(orderLog(first));
+        assertEq(reaction(old).length, 0);
+        assertEq(reaction(priceLog(150, 1)).length, 0);
+        uint256 next = place(false, 100, 1, 100, false);
+        Vm.Log[] memory logs = reaction(orderLog(next));
+        assertEq(logs.length, 3);
+        assertEq(reaction(old).length, 0);
+        deliver(logs[2]);
+        deliver(logs[0]); // Delayed acknowledgement cannot revive a closed order.
+        assertEq(uint256(book.getOrder(next).status), uint256(QuoteBook.Status.Cancelled));
+        assertFalse(book.getOrder(next).mirrored);
+    }
+
+    function testInvalidOrdersAndOthersCannotCancel() public {
+        vm.startPrank(MAKER);
+        vm.expectRevert(QuoteBook.InvalidOrder.selector);
+        book.place(true, 1, 0, 100, false);
+        vm.expectRevert(QuoteBook.InvalidOrder.selector);
+        book.place(true, 0, 1, 100, false);
+        vm.expectRevert(QuoteBook.InvalidOrder.selector);
+        book.place(true, 1, 1, 10_001, false);
+        vm.stopPrank();
+        uint256 id = place(true, 100, 2, 100, false);
+        vm.prank(TAKER);
+        vm.expectRevert(QuoteBook.NotMaker.selector);
+        book.cancelOwn(id);
+        vm.prank(MAKER);
+        vm.expectRevert(QuoteBook.SelfFill.selector);
+        book.fill(id, 1, 100);
+    }
+
+    function testCapAndReusesOnlyClosedSlot() public {
+        for (uint256 i = 1; i <= 8; ++i) {
+            assertEq(place(true, 100, 1, 100, false), i);
+        }
+        vm.prank(MAKER);
+        vm.expectRevert(QuoteBook.BoardFull.selector);
+        book.place(true, 100, 1, 100, false);
+        vm.prank(MAKER);
+        book.cancelOwn(5);
+        uint256 id = place(true, 100, 1, 100, false);
+        assertEq(book.getOrder(id).slot, 4);
+        assertEq(book.activeOrderIds(4), id);
+        assertEq(book.makerOrderCount(MAKER), 9);
+    }
+
+    function testSettlementRevertDoesNotCloseOrder() public {
+        uint256 id = place(false, 100, 1, 100, false);
+        vm.prank(address(0x123456));
+        vm.expectRevert();
+        book.fill(id, 1, 100);
+        assertEq(uint256(book.getOrder(id).status), uint256(QuoteBook.Status.Open));
+        assertEq(book.activeOrderIds(0), id);
+        assertEq(book.baseToken().balanceOf(address(book)), 1);
+    }
+
+    function testReactiveDebtBlocksUntilFullyFundedAndCovered() public {
+        uint256 id = place(false, 100, 1, 100, false);
+        IReactive.LogRecord memory orderRecord = orderLog(id);
+        service.setDebt(address(network), 3 wei);
+        vm.deal(address(network), 2 wei);
+        vm.expectRevert(bytes("Insufficient funds"));
+        network.coverDebt();
+        vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(network)));
+        service.dispatch(address(network), mirror, orderRecord);
+        (bool funded,) = address(network).call{value: 2 wei}("");
+        assertTrue(funded);
+        network.coverDebt();
+        assertEq(service.debt(address(network)), 0);
+        assertEq(address(network).balance, 1 wei);
+        syncOrder(id);
+    }
+
+    function testCallbackDebtUsesNativeBalanceAndLeavesEscrowUntouched() public {
+        uint256 id = place(false, 100, 2, 100, false);
+        syncOrder(id);
+        Vm.Log memory callbackLog = reaction(priceLog(120, 1))[1];
+        proxy.setDebt(address(book), 2 wei);
+        vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(book)));
+        deliver(callbackLog);
+        assertEq(book.baseToken().balanceOf(address(book)), 2);
+        (bool funded,) = address(book).call{value: 2 wei}("");
+        assertTrue(funded);
+        book.coverDebt();
+        assertEq(proxy.debt(address(book)), 0);
+        deliver(callbackLog);
+        assertEq(book.baseToken().balanceOf(address(book)), 0);
+    }
+
+    function testOnlyVendorCanCharge() public {
+        vm.deal(address(book), 1 wei);
+        vm.expectRevert(bytes("Authorized sender only"));
+        book.pay(1 wei);
+        vm.prank(PROXY);
+        book.pay(1 wei);
+        assertEq(address(book).balance, 0);
+    }
+}
+
+interface GasSnapshotVm {
+    function snapshotGasLastFrame(string calldata name) external returns (uint256);
+}
+
+contract QuoteGuardGasTest is Fixture {
+    function setUp() public override {
+        super.setUp();
+        for (uint256 i; i < 8; ++i) syncOrder(place(true, 100, 2, 100, i == 8 - 1));
+    }
+
+    function testGasReactEightBreachedOrders() public {
+        IReactive.LogRecord memory log = priceLog(80, 1);
+        vm.recordLogs();
+        mirror.react(log);
+        uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("reactEight");
+        assertEq(vm.getRecordedLogs().length, 16);
+        emit log_named_uint("react() eight breached orders, callee gas", gasUsed);
+        assertLt(gasUsed, 900_000);
+    }
+
+    function testGasCancelCallback() public {
+        vm.prank(PROXY);
+        book.cancel(RVM_ID, 1, 1, 80, 1, ORIGIN_HASH);
+        uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("cancel");
+        emit log_named_uint("cancel() callback, callee gas", gasUsed);
+        assertLt(gasUsed, 150_000);
+    }
+
+    function testGasRepriceCallback() public {
+        vm.prank(PROXY);
+        book.reprice(RVM_ID, 8, 1, 80, 1, ORIGIN_HASH);
+        uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("reprice");
+        emit log_named_uint("reprice() callback, callee gas", gasUsed);
+        assertLt(gasUsed, 150_000);
+    }
+}
+
+contract ProtectionHandler is Test {
+    QuoteBook private book;
+    address private proxy;
+    address private rvmId;
+    address private taker;
+    uint256 public sequence;
+    uint256 public staleFills;
+    uint256 public completed;
+
+    constructor(QuoteBook quoteBook, address proxyAddress, address reactiveDeployer, address trader) {
+        book = quoteBook;
+        proxy = proxyAddress;
+        rvmId = reactiveDeployer;
+        taker = trader;
+        book.baseToken().claim();
+        book.quoteToken().claim();
+        book.baseToken().approve(address(book), type(uint256).max);
+        book.quoteToken().approve(address(book), type(uint256).max);
+    }
+
+    function crossThresholdThenTryStaleFill(bool bid, bool reprice, uint128 rawRef, uint8 rawQuantity) external {
+        uint128 ref = uint128(_bound(rawRef, 10, 200));
+        uint128 quantity = uint128(_bound(rawQuantity, 1, 3));
+        uint128 stale = bid ? ref + 1 : ref - 1;
+        uint256 id = book.place(bid, stale, quantity, 0, reprice);
+        ++sequence;
+        vm.prank(proxy);
+        if (reprice) book.reprice(rvmId, id, 1, ref, sequence, bytes32(sequence));
+        else book.cancel(rvmId, id, 1, ref, sequence, bytes32(sequence));
+        QuoteBook.Order memory order = book.getOrder(id);
+        assertEq(order.referenceSeq, sequence);
+        vm.prank(taker);
+        (bool filled,) = address(book).call(abi.encodeCall(QuoteBook.fill, (id, 1, stale)));
+        if (filled) ++staleFills;
+        vm.prank(taker);
+        (filled,) = address(book).call(abi.encodeCall(QuoteBook.fill, (id, order.revision, stale)));
+        if (filled) ++staleFills;
+        if (!filled && reprice && book.getOrder(id).status == QuoteBook.Status.Open) book.cancelOwn(id);
+        ++completed;
+    }
+}
+
+contract QuoteGuardInvariantTest is Fixture {
+    ProtectionHandler private handler;
+
+    function setUp() public override {
+        super.setUp();
+        handler = new ProtectionHandler(book, PROXY, RVM_ID, TAKER);
+        targetContract(address(handler));
+    }
+
+    function invariant_BreachedQuoteCannotBeFilledAfterCallback() public view {
+        assertEq(handler.staleFills(), 0);
+        assertEq(book.orderCount(), handler.completed());
+        assertEq(book.baseToken().balanceOf(address(book)), 0);
+        assertEq(book.quoteToken().balanceOf(address(book)), 0);
+    }
+}

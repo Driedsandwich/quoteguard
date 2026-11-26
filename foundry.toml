@@ -1,0 +1,20 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+solc_version = "0.8.28"
+evm_version = "paris"
+optimizer = true
+optimizer_runs = 200
+remappings = ["reactive-lib/=lib/reactive-lib/src/", "forge-std/=lib/reactive-lib/lib/forge-std/src/"]
+fs_permissions = [{ access = "read", path = "./config/chains.json" }]
+
+[invariant]
+runs = 128
+depth = 32
+fail_on_revert = true
+
+[rpc_endpoints]
+base_sepolia = "${BASE_SEPOLIA_RPC_URL}"
+lasna = "${LASNA_RPC_URL}"
+unichain_sepolia = "${UNICHAIN_SEPOLIA_RPC_URL}"

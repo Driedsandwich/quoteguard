@@ -1,0 +1,29 @@
+{
+  "name": "quoteguard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "measure": "node measure/latency.ts",
+    "race": "node measure/latency.ts --race",
+    "price": "node app/price.ts",
+    "quoteguard": "node app/cli.ts",
+    "mcp": "node app/mcp.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "viem": "2.58.6",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  },
+  "bin": {
+    "quoteguard": "./app/cli.ts"
+  }
+}
