@@ -1,8 +1,7 @@
 import { strict as assert } from 'node:assert';
 import type { Hash } from 'viem';
 
-export type Observed = {
-  monotonicMs: number;
+export type Inclusion = {
   chainId: number;
   blockNumber: bigint;
   blockHash: Hash;
@@ -10,6 +9,7 @@ export type Observed = {
   transactionIndex: number;
   transactionHash: Hash;
 };
+export type Observed = Inclusion & { monotonicMs: number };
 export type Sent = { monotonicMs: number; utc: string; transactionHash: Hash };
 export type RaceResult = 'protected' | 'taken' | 'inconclusive';
 export type Sample = {
@@ -22,8 +22,9 @@ export type Sample = {
   nextPrice?: bigint;
   sent?: Sent;
   origin?: Observed;
-  reaction?: Observed;
-  destination?: Observed & { outcome: string };
+  reaction?: Inclusion & { monotonicMs?: number };
+  reactionObservationIssue?: string;
+  destination?: Observed & { outcome: string; action?: string; referencePrice?: bigint; expectedRevision?: bigint };
   takerSent?: Sent;
   takerWaitMs?: number;
   takerReceipt?: Observed & { status: 'success' | 'reverted'; filledOriginal: boolean };
@@ -43,7 +44,7 @@ export function decideRace(sample: Sample): RaceResult {
   return 'inconclusive';
 }
 
-function distribution(values: number[]) {
+export function distribution(values: number[]) {
   const sorted = [...values].sort((a, b) => a - b);
   const n = sorted.length;
   if (n === 0) return { n, median: null, p95: null };
@@ -52,15 +53,17 @@ function distribution(values: number[]) {
 }
 
 export function report(mode: 'live' | 'dry-run', experiment: 'latency' | 'race', samples: Sample[]) {
-  const successes = samples.filter((sample) => sample.failures.length === 0 && sample.sent && sample.origin
-    && sample.reaction && sample.destination?.outcome === 'applied').length;
+  const successes = samples.filter((sample) => experiment === 'race'
+    ? sample.raceResult === 'protected' || sample.raceResult === 'taken'
+    : sample.origin && sample.destination?.outcome === 'applied').length;
   const select = (start: 'sent' | 'origin' | 'reaction', end: 'origin' | 'reaction' | 'destination', clock: 'mono' | 'block') =>
     distribution(samples.flatMap((sample) => {
       if (end === 'destination' && sample.destination?.outcome !== 'applied') return [];
       const from = sample[start];
       const to = sample[end];
       if (!from || !to) return [];
-      if (clock === 'mono') return [to.monotonicMs - from.monotonicMs];
+      if (clock === 'mono') return from.monotonicMs === undefined || to.monotonicMs === undefined
+        ? [] : [to.monotonicMs - from.monotonicMs];
       return 'blockTimestampSec' in from ? [Number(to.blockTimestampSec - from.blockTimestampSec)] : [];
     }));
   const delays = [...new Set(samples.flatMap((sample) => sample.delayMs === undefined ? [] : [sample.delayMs]))].sort((a, b) => a - b);
@@ -76,18 +79,18 @@ export function report(mode: 'live' | 'dry-run', experiment: 'latency' | 'race',
     };
   });
   return {
-    version: 1, mode, experiment, attempts: samples.length, successes, failures: samples.length - successes,
+    version: 2, mode, experiment, attempts: samples.length, successes, failures: samples.length - successes,
     latencyMs: {
+      baseToCancel: select('origin', 'destination', 'mono'),
       submitToBase: select('sent', 'origin', 'mono'),
       baseToReaction: select('origin', 'reaction', 'mono'),
       reactionToCancel: select('reaction', 'destination', 'mono'),
-      baseToCancel: select('origin', 'destination', 'mono'),
       submitToCancel: select('sent', 'destination', 'mono'),
     },
     blockDeltaSec: {
+      baseToCancel: select('origin', 'destination', 'block'),
       baseToReaction: select('origin', 'reaction', 'block'),
       reactionToCancel: select('reaction', 'destination', 'block'),
-      baseToCancel: select('origin', 'destination', 'block'),
     },
     ...(experiment === 'race' ? { race } : {}),
     samples,
@@ -98,13 +101,13 @@ export function dryRun(experiment: 'latency' | 'race') {
   const hash: Hash = `0x${'01'.repeat(32)}`;
   const origin: Observed = { monotonicMs: 20, chainId: 84532, blockNumber: 5n, blockHash: hash, blockTimestampSec: 100n,
     transactionIndex: 1, transactionHash: hash };
-  const reaction = { ...origin, chainId: 5318007, monotonicMs: 40 };
   const sample: Sample = {
     run: 1, sent: { monotonicMs: 10, utc: '2000-01-01T00:00:00.000Z', transactionHash: hash },
-    origin, reaction, destination: { ...origin, chainId: 1301, monotonicMs: 110, blockTimestampSec: 101n, outcome: 'applied' },
+    origin, reactionObservationIssue: 'Synthetic missing Lasna log',
+    destination: { ...origin, chainId: 1301, monotonicMs: 110, blockTimestampSec: 101n, outcome: 'applied' },
     failures: [],
   };
-  const samples: Sample[] = [sample, { run: 2, failures: [{ stage: 'observeReaction', reason: 'Synthetic timeout' }] }];
+  const samples: Sample[] = [sample, { run: 2, failures: [{ stage: 'observeUnichain', reason: 'Synthetic timeout' }] }];
   if (experiment === 'race') {
     assert(sample.destination);
     sample.delayMs = 500;
@@ -122,8 +125,13 @@ export function dryRun(experiment: 'latency' | 'race') {
   const result = report('dry-run', experiment, samples);
   assert.deepEqual(distribution([300, 100]), { n: 2, median: 200, p95: 300 });
   assert.deepEqual(result.latencyMs.submitToCancel, { n: 1, median: 100, p95: 100 });
+  assert.equal(result.latencyMs.baseToReaction.n, 0);
+  assert.equal(result.latencyMs.baseToCancel.median, 90);
   assert.equal(result.blockDeltaSec.baseToCancel.median, 1);
-  if (experiment === 'race') assert.equal(result.race?.[0].protectedRate, 0.5);
+  if (experiment === 'race') {
+    assert.equal(result.successes, 2);
+    assert.equal(result.race?.[0].protectedRate, 0.5);
+  }
   else assert.equal(result.failures, 1);
   return result;
 }

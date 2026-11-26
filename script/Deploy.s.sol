@@ -38,7 +38,7 @@ contract DeployQuoteBook is TestnetDeployment {
         address proxy = vm.parseJsonAddress(json, ".destinations.unichainSepolia.callbackProxy");
         if (proxy.code.length == 0) revert MissingCallbackProxy();
         vm.startBroadcast(vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        book = new QuoteBook(proxy);
+        book = new QuoteBook{value: vm.envOr("BOOK_INITIAL_WEI", uint256(0))}(proxy);
         vm.stopBroadcast();
     }
 }
@@ -47,11 +47,12 @@ contract DeployQuoteGuard is TestnetDeployment {
     function run() external returns (QuoteGuardReactive guard, address billingService) {
         string memory json = config();
         requireChain(json, ".reactive.chainId");
-        address system = vm.parseJsonAddress(json, ".reactive.systemContract");
+        address service = vm.parseJsonAddress(json, ".reactive.defaultService");
+        if (service.code.length == 0) revert MissingReactiveService();
         address pool = vm.envAddress("PRICE_POOL_ADDRESS");
         address book = vm.envAddress("QUOTE_BOOK_ADDRESS");
         vm.startBroadcast(vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        guard = new QuoteGuardReactive(pool, book, system);
+        guard = new QuoteGuardReactive{value: vm.envOr("REACTIVE_INITIAL_WEI", uint256(0))}(pool, book);
         vm.stopBroadcast();
         if (guard.isReactiveVm()) revert MissingReactiveService();
         billingService = guard.billingService();

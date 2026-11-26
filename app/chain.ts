@@ -28,10 +28,12 @@ export const bookAbi = parseAbi([
   'function lastAppliedBlock(address maker) view returns (uint256)',
   'function baseToken() view returns (address)',
   'function quoteToken() view returns (address)',
+  'function allowedMakers(address maker) view returns (bool)',
   'function place(bool isBid, uint128 price, uint128 quantity, uint16 limitBps, bool autoReprice) returns (uint256 id)',
+  'function placeWithAcknowledgement(bool isBid, uint128 price, uint128 quantity, uint16 limitBps, bool autoReprice) returns (uint256 id)',
   'function fill(uint256 id, uint64 expectedRevision, uint128 expectedPrice)',
   'function cancelOwn(uint256 id)',
-  'event OrderSnapshot(uint256 indexed orderId, address indexed maker, uint8 indexed slot, bool open, bool isBid, uint128 price, uint16 limitBps, bool autoReprice, uint64 revision)',
+  'event OrderSnapshot(uint256 indexed orderId, address indexed maker, uint8 indexed slot, bool open, bool isBid, uint128 price, uint16 limitBps, bool autoReprice, uint64 revision, bool requestAck)',
   'event Filled(uint256 indexed orderId, address indexed taker, uint128 price, uint128 quantity)',
   'event Protection(uint256 indexed orderId, uint256 indexed seq, bytes32 indexed originTxHash, uint8 action, uint8 outcome, uint128 referencePrice, uint128 oldPrice, uint64 expectedRevision)',
 ]);

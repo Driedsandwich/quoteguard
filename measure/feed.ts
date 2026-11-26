@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { formatLog } from 'viem';
 import type { Address, Hash, Log, RpcLog } from 'viem';
 import type { wsClient } from '../app/chain.ts';
-import type { Observed } from './report.ts';
+import type { Inclusion, Observed } from './report.ts';
 
 export type WsClient = ReturnType<typeof wsClient>;
 type Seen<T> = { log: Log; data: T; monotonicMs: number };
@@ -54,12 +54,15 @@ export async function feed<T>(client: WsClient, address: Address, topic: Hash, d
 }
 
 export async function stamp(client: WsClient, seen: Seen<unknown>): Promise<Observed> {
-  const { log, monotonicMs } = seen;
+  return { ...await inclusion(client, seen.log), monotonicMs: seen.monotonicMs };
+}
+
+export async function inclusion(client: Pick<WsClient, 'chain' | 'getBlock'>, log: Log): Promise<Inclusion> {
   if (log.blockNumber === null || !log.blockHash || !log.transactionHash || log.transactionIndex === null) {
-    throw new Error('Subscription event is missing inclusion fields.');
+    throw new Error('Event is missing inclusion fields.');
   }
   const block = await client.getBlock({ blockNumber: log.blockNumber });
   if (block.hash !== log.blockHash) throw new Error('Observed block is no longer canonical.');
-  return { monotonicMs, chainId: client.chain.id, blockNumber: block.number, blockHash: block.hash,
+  return { chainId: client.chain.id, blockNumber: block.number, blockHash: block.hash,
     blockTimestampSec: block.timestamp, transactionIndex: log.transactionIndex, transactionHash: log.transactionHash };
 }

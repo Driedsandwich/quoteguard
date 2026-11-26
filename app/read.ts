@@ -1,5 +1,5 @@
 import { readFile, stat } from 'node:fs/promises';
-import { isAddressEqual } from 'viem';
+import { isAddressEqual, parseEventLogs } from 'viem';
 import type { Address } from 'viem';
 import { z } from 'zod';
 import {
@@ -58,7 +58,7 @@ export async function orders(maker: Address, limit: number, offset = 0) {
 }
 
 export async function lastProtections(maker: Address, limit: number, lookbackBlocks: number, asOfBlock?: bigint) {
-  const { base, uni, board } = connect();
+  const { base, uni, source, board } = connect();
   await Promise.all([requireChain(base), requireChain(uni)]);
   const lastBlock = await uni.readContract({
     ...board, functionName: 'lastAppliedBlock', args: [maker], blockNumber: asOfBlock,
@@ -80,11 +80,16 @@ export async function lastProtections(maker: Address, limit: number, lookbackBlo
       uni.getBlock({ blockHash: log.blockHash }),
       base.getTransactionReceipt({ hash: log.args.originTxHash }).catch(() => null),
     ]);
-    const origin = originReceipt ? await base.getBlock({ blockHash: originReceipt.blockHash }).catch(() => null) : null;
+    const priceLog = originReceipt && parseEventLogs({ abi: poolAbi, eventName: 'Price', logs: originReceipt.logs })
+      .find((event) => isAddressEqual(event.address, source.address) && event.args.seq === log.args.seq
+        && event.args.price === log.args.referencePrice);
+    const origin = priceLog ? await base.getBlock({ blockNumber: priceLog.blockNumber }).catch(() => null) : null;
+    const originTimestampSec = origin && origin.hash === priceLog?.blockHash ? origin.timestamp : null;
     protections.push({
       transactionHash: log.transactionHash, blockNumber: log.blockNumber, timestampSec: uniBlock.timestamp,
-      originTransactionHash: log.args.originTxHash, originTimestampSec: origin?.timestamp ?? null,
-      blockTimestampDeltaSec: origin ? uniBlock.timestamp - origin.timestamp : null,
+      evidence: originTimestampSec === null ? 'destinationProtection' : 'destinationProtectionAndBasePrice',
+      originTransactionHash: log.args.originTxHash, originTimestampSec,
+      blockTimestampDeltaSec: originTimestampSec === null ? null : uniBlock.timestamp - originTimestampSec,
       orderId: log.args.orderId, seq: log.args.seq, action: actions[log.args.action],
       referencePrice: log.args.referencePrice, oldPrice: log.args.oldPrice, revision: log.args.expectedRevision,
     });
@@ -94,7 +99,7 @@ export async function lastProtections(maker: Address, limit: number, lookbackBlo
 }
 
 const savedReport = z.object({
-  version: z.literal(1), mode: z.enum(['dry-run', 'live']), experiment: z.enum(['latency', 'race']),
+  version: z.union([z.literal(1), z.literal(2)]), mode: z.enum(['dry-run', 'live']), experiment: z.enum(['latency', 'race']),
   attempts: z.number(), successes: z.number(), failures: z.number(),
   latencyMs: z.record(z.string(), z.object({ n: z.number(), median: z.number().nullable(), p95: z.number().nullable() })),
   blockDeltaSec: z.record(z.string(), z.object({ n: z.number(), median: z.number().nullable(), p95: z.number().nullable() })),

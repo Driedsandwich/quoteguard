@@ -40,6 +40,9 @@ contract QuoteBook is AbstractCallback {
     }
 
     error ZeroProxy();
+    error NotOwner();
+    error MakerNotAllowed();
+    error MakerLimitReached();
     error InvalidOrder();
     error BoardFull();
     error NotMaker();
@@ -57,8 +60,10 @@ contract QuoteBook is AbstractCallback {
         uint128 price,
         uint16 limitBps,
         bool autoReprice,
-        uint64 revision
+        uint64 revision,
+        bool requestAck
     );
+    event MakerPermission(address indexed maker, bool allowed);
     event OrderMirrored(uint256 indexed orderId);
     event Filled(uint256 indexed orderId, address indexed taker, uint128 price, uint128 quantity);
     event Protection(
@@ -73,18 +78,29 @@ contract QuoteBook is AbstractCallback {
     );
 
     uint8 public constant MAX_OPEN = 8;
+    uint8 public constant MAX_OPEN_PER_MAKER = 2;
+    address public immutable owner;
     DemoToken public immutable baseToken;
     DemoToken public immutable quoteToken;
     uint256 public orderCount;
     uint256[MAX_OPEN] public activeOrderIds;
     mapping(uint256 => Order) private orders;
     mapping(address => uint256[]) private makerOrderIds;
+    mapping(address => bool) public allowedMakers;
+    mapping(address => uint8) public makerOpenCount;
     mapping(address => uint256) public lastAppliedBlock;
 
-    constructor(address callbackProxy) AbstractCallback(callbackProxy) {
+    constructor(address callbackProxy) payable AbstractCallback(callbackProxy) {
         if (callbackProxy == address(0)) revert ZeroProxy();
+        owner = msg.sender;
         baseToken = new DemoToken("QuoteGuard Base", "QBASE");
         quoteToken = new DemoToken("QuoteGuard Quote", "QQUOTE");
+    }
+
+    function setMakerAllowed(address maker, bool allowed) external {
+        if (msg.sender != owner) revert NotOwner();
+        allowedMakers[maker] = allowed;
+        emit MakerPermission(maker, allowed);
     }
 
     function getOrder(uint256 id) external view returns (Order memory) {
@@ -107,6 +123,23 @@ contract QuoteBook is AbstractCallback {
         external
         returns (uint256 id)
     {
+        return _place(isBid, price, quantity, limitBps, autoReprice, false);
+    }
+
+    /// @notice Requests an acknowledgement if ReactVM sees this order open without an immediate breach.
+    function placeWithAcknowledgement(bool isBid, uint128 price, uint128 quantity, uint16 limitBps, bool autoReprice)
+        external
+        returns (uint256 id)
+    {
+        return _place(isBid, price, quantity, limitBps, autoReprice, true);
+    }
+
+    function _place(bool isBid, uint128 price, uint128 quantity, uint16 limitBps, bool autoReprice, bool requestAck)
+        private
+        returns (uint256 id)
+    {
+        if (!allowedMakers[msg.sender]) revert MakerNotAllowed();
+        if (makerOpenCount[msg.sender] >= MAX_OPEN_PER_MAKER) revert MakerLimitReached();
         if (price == 0 || quantity == 0 || limitBps > QuoteMath.BPS) revert InvalidOrder();
         uint8 slot = 0;
         while (slot < MAX_OPEN && activeOrderIds[slot] != 0) ++slot;
@@ -125,7 +158,8 @@ contract QuoteBook is AbstractCallback {
         order.quantity = quantity;
         activeOrderIds[slot] = id;
         makerOrderIds[msg.sender].push(id);
-        _snapshot(id, order);
+        ++makerOpenCount[msg.sender];
+        _snapshot(id, order, requestAck);
         if (isBid) {
             if (!quoteToken.transferFrom(msg.sender, address(this), uint256(price) * quantity)) {
                 revert TokenTransferFailed();
@@ -160,7 +194,7 @@ contract QuoteBook is AbstractCallback {
         _cancel(id, order);
     }
 
-    /// @notice Confirms the initial snapshot reached the ReactVM. Fills can occur before this confirmation.
+    /// @notice Confirms delivery of an order's opt-in acknowledgement. Fills can occur before confirmation.
     function acknowledge(address rvmId, uint256 id) external authorizedSenderOnly rvmIdOnly(rvmId) {
         Order storage order = orders[id];
         if (order.status != Status.Open || order.mirrored) return;
@@ -222,7 +256,7 @@ contract QuoteBook is AbstractCallback {
             } else {
                 order.price = referencePrice;
                 ++order.revision;
-                _snapshot(id, order);
+                _snapshot(id, order, false);
                 if (order.isBid) {
                     uint256 refund = (uint256(oldPrice) - referencePrice) * order.quantity;
                     if (!quoteToken.transfer(order.maker, refund)) revert TokenTransferFailed();
@@ -244,10 +278,11 @@ contract QuoteBook is AbstractCallback {
         order.status = status;
         ++order.revision;
         delete activeOrderIds[order.slot];
-        _snapshot(id, order);
+        --makerOpenCount[order.maker];
+        _snapshot(id, order, false);
     }
 
-    function _snapshot(uint256 id, Order storage order) private {
+    function _snapshot(uint256 id, Order storage order, bool requestAck) private {
         emit OrderSnapshot(
             id,
             order.maker,
@@ -257,7 +292,8 @@ contract QuoteBook is AbstractCallback {
             order.price,
             order.limitBps,
             order.autoReprice,
-            order.revision
+            order.revision,
+            requestAck
         );
     }
 }

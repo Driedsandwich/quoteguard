@@ -7,18 +7,19 @@ import {
 } from 'viem';
 import type { Address, Hash, Hex } from 'viem';
 import {
-  account, address, baseSepolia, bookAbi, env, httpClient, integer, json, lasna, outcomes, poolAbi, priceEvent, protectionEvent,
+  account, actions, address, baseSepolia, bookAbi, env, integer, json, lasna, outcomes, poolAbi, priceEvent, protectionEvent,
   reactionEvent, reactiveAbi, reason, requireChain, rpc, tokenAbi, unichainSepolia, wsClient,
 } from '../app/chain.ts';
 import { feed, stamp } from './feed.ts';
 import type { WsClient } from './feed.ts';
+import { backfillLasna } from './backfill.ts';
 import { decideRace, dryRun, report } from './report.ts';
 import type { Sample, Sent } from './report.ts';
 
 const addresses = () => ({
   pricePool: address(env('PRICE_POOL_ADDRESS'), 'PRICE_POOL_ADDRESS'),
   quoteBook: address(env('QUOTE_BOOK_ADDRESS'), 'QUOTE_BOOK_ADDRESS'),
-  reactive: address(env('REACTIVE_ADDRESS'), 'REACTIVE_ADDRESS'),
+  reactive: process.env.REACTIVE_ADDRESS,
 });
 
 function walletFor(client: WsClient, keyName: string, urlName: string) {
@@ -68,8 +69,6 @@ async function runLive(runs: number, timeoutMs: number, delays: number[]) {
   const contracts = addresses();
   const base = wsClient(baseSepolia, 'BASE_SEPOLIA_WS_URL');
   const uni = wsClient(unichainSepolia, 'UNICHAIN_SEPOLIA_WS_URL');
-  const lasnaHttp = httpClient(lasna, 'LASNA_RPC_URL');
-  const rn = process.env.LASNA_WS_URL ? wsClient(lasna, 'LASNA_WS_URL') : undefined;
   const updater = walletFor(base, 'PRICE_UPDATER_PRIVATE_KEY', 'BASE_SEPOLIA_WS_URL');
   const maker = walletFor(uni, 'MAKER_PRIVATE_KEY', 'UNICHAIN_SEPOLIA_WS_URL');
   const taker = delays.length > 0 ? walletFor(uni, 'TAKER_PRIVATE_KEY', 'UNICHAIN_SEPOLIA_WS_URL') : undefined;
@@ -81,28 +80,31 @@ async function runLive(runs: number, timeoutMs: number, delays: number[]) {
       await requireChain(client);
     }));
     for (const result of connections) if (result.status === 'rejected') throw result.reason;
-    await requireChain(lasnaHttp);
     const source = { address: contracts.pricePool, abi: poolAbi };
     const board = { address: contracts.quoteBook, abi: bookAbi };
-    const guard = { address: contracts.reactive, abi: reactiveAbi };
-    const [writer, guardPool, guardBook, baseToken, quoteToken] = await Promise.all([
+    const [writer, baseToken, quoteToken, allowed] = await Promise.all([
       base.readContract({ ...source, functionName: 'updater' }),
-      lasnaHttp.readContract({ ...guard, functionName: 'pool' }),
-      lasnaHttp.readContract({ ...guard, functionName: 'book' }),
       uni.readContract({ ...board, functionName: 'baseToken' }),
       uni.readContract({ ...board, functionName: 'quoteToken' }),
+      uni.readContract({ ...board, functionName: 'allowedMakers', args: [maker.account.address] }),
     ]);
     if (!isAddressEqual(writer, updater.account.address)) throw new Error('PRICE_UPDATER_PRIVATE_KEY is not the pool updater.');
-    if (!isAddressEqual(guardPool, source.address) || !isAddressEqual(guardBook, board.address)) {
-      throw new Error('The Lasna contract points to a different pool or book.');
-    }
-    let lasnaObservationIssue = rn ? undefined : 'LASNA_WS_URL was not set.';
+    if (!allowed) throw new Error('The book owner must allow MAKER_PRIVATE_KEY’s address before measurement.');
+    let lasnaObservationIssue: string | undefined;
     const openReactionFeed = async () => {
-      if (!rn) return undefined;
-      sockets.push(await rn.transport.getRpcClient());
-      await requireChain(rn);
-      return feed(rn, guard.address, toEventSelector(reactionEvent), (log) =>
+      const client = wsClient(lasna, 'LASNA_WS_URL');
+      const guard = { address: address(env('REACTIVE_ADDRESS'), 'REACTIVE_ADDRESS'), abi: reactiveAbi };
+      sockets.push(await client.transport.getRpcClient());
+      await requireChain(client);
+      const [guardPool, guardBook] = await Promise.all([
+        client.readContract({ ...guard, functionName: 'pool' }), client.readContract({ ...guard, functionName: 'book' }),
+      ]);
+      if (!isAddressEqual(guardPool, source.address) || !isAddressEqual(guardBook, board.address)) {
+        throw new Error('The Lasna contract points to a different pool or book.');
+      }
+      const events = await feed(client, guard.address, toEventSelector(reactionEvent), (log) =>
         parseEventLogs({ abi: reactiveAbi, eventName: 'ProtectionRequested', logs: [log] })[0]?.args);
+      return { client, events };
     };
     const [baseFeed, uniFeed, rnFeed] = await Promise.all([
       feed(base, source.address, toEventSelector(priceEvent), (log) =>
@@ -145,7 +147,9 @@ async function runLive(runs: number, timeoutMs: number, delays: number[]) {
               functionName: 'balanceOf', args: [taker.account.address] });
             if (balance < (isBid ? 1n : current)) throw new Error('Taker demo-token balance is insufficient.');
           }
-          const orderHash = await maker.writeContract({ ...board, functionName: 'place', args: [isBid, current, 1n, 100, false] });
+          const orderHash = await maker.writeContract({
+            ...board, functionName: 'placeWithAcknowledgement', args: [isBid, current, 1n, 100, false],
+          });
           const placed = await confirm(uni, orderHash, timeoutMs);
           if (placed.status !== 'success') throw new Error('Maker order placement reverted.');
           const order = parseEventLogs({ abi: bookAbi, eventName: 'OrderSnapshot', logs: placed.logs })
@@ -172,10 +176,10 @@ async function runLive(runs: number, timeoutMs: number, delays: number[]) {
           observationTimer = setTimeout(() => abort.abort(), timeoutMs);
           const origin = baseFeed.wait((event, log) => log.transactionHash === preparedPrice.hash
             && event.seq === seq && event.price === nextPrice, signal);
-          const reactive = rnFeed?.wait((event) => event.originTxHash === preparedPrice.hash && event.seq === seq
+          const reactive = rnFeed?.events.wait((event) => event.originTxHash === preparedPrice.hash && event.seq === seq
             && event.orderId === id && event.action === 0 && event.revision === 1n, signal);
           const destination = uniFeed.wait((event) => event.originTxHash === preparedPrice.hash && event.seq === seq
-            && event.orderId === id && event.action === 0 && event.expectedRevision === 1n, signal);
+            && event.orderId === id && event.action === 0 && event.referencePrice === nextPrice && event.expectedRevision === 1n, signal);
 
           const attemptFill = async () => {
             if (!taker || !preparedFill || delayMs === undefined) return;
@@ -212,19 +216,27 @@ async function runLive(runs: number, timeoutMs: number, delays: number[]) {
               await store(seen);
             } catch (error) { sample.failures.push({ stage: field, reason: reason(error) }); }
           };
+          const reaction = (async () => {
+            try {
+              const seen = await reactive;
+              if (seen && rnFeed) sample.reaction = await stamp(rnFeed.client, seen);
+              else sample.reactionObservationIssue = lasnaObservationIssue ?? rnFeed?.events.failure
+                ?? 'Matching Lasna reaction log was unavailable during the trial.';
+            } catch (error) { sample.reactionObservationIssue = reason(error); }
+          })();
           await Promise.all([
             submission, fill,
             collect('observeBase', origin, async (seen) => { sample.origin = await stamp(base, seen); },
               () => priceSubmissionError ?? baseFeed.failure ?? 'Matching Price log timed out.'),
-            collect('observeLasna', reactive, async (seen) => {
-              if (rn) sample.reaction = await stamp(rn, seen);
-            }, () => lasnaObservationIssue ?? rnFeed?.failure ?? 'Matching Lasna reaction log was unavailable or timed out.'),
             collect('observeUnichain', destination, async (seen) => {
               const outcome = outcomes[seen.data.outcome] ?? 'unknown';
-              sample.destination = { ...await stamp(uni, seen), outcome };
-              if (outcome !== 'applied') throw new Error(`Cancel skipped: ${outcome}.`);
+              sample.destination = { ...await stamp(uni, seen), outcome, action: actions[seen.data.action],
+                referencePrice: seen.data.referencePrice, expectedRevision: seen.data.expectedRevision };
+              if (!taker && outcome !== 'applied') throw new Error(`Cancel skipped: ${outcome}.`);
             }, () => uniFeed.failure ?? 'Matching Unichain Protection log timed out.'),
           ]);
+          abort.abort();
+          await reaction;
         } catch (error) {
           sample.failures.push({ stage, reason: reason(error) });
         } finally {
@@ -259,12 +271,24 @@ async function main() {
   const { values } = parseArgs({ options: {
     runs: { type: 'string', default: '10' }, 'timeout-ms': { type: 'string', default: '120000' },
     'delays-ms': { type: 'string' }, race: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+    'backfill-lasna': { type: 'string' }, 'from-block': { type: 'string' }, 'to-block': { type: 'string' },
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('npm run measure -- [--runs N] [--timeout-ms N] [--dry-run]\nnpm run race -- [--delays-ms 0,500,1000,2000,4000] [--runs N] [--timeout-ms N] [--dry-run]');
+    console.log('npm run measure -- [--runs N] [--timeout-ms N] [--dry-run]\nnpm run race -- [--delays-ms 0,500,1000,2000,4000] [--runs N] [--timeout-ms N] [--dry-run]\nnpm run measure -- --backfill-lasna <report.json> --from-block N --to-block N');
     return;
   }
+  if (values['backfill-lasna']) {
+    const from = values['from-block'];
+    const to = values['to-block'];
+    if (!from || !to || !/^\d+$/.test(from) || !/^\d+$/.test(to) || BigInt(from) > BigInt(to)) {
+      throw new Error('Set an inclusive Lasna block range with --from-block and --to-block.');
+    }
+    if (values.race || values['dry-run']) throw new Error('Use --backfill-lasna with a saved live report.');
+    console.log(json(await backfillLasna(values['backfill-lasna'], BigInt(from), BigInt(to))));
+    return;
+  }
+  if (values['from-block'] || values['to-block']) throw new Error('Block range options require --backfill-lasna.');
   const runs = integer(values.runs, '--runs', 1, 1000);
   const timeout = integer(values['timeout-ms'], '--timeout-ms', 500, 900_000);
   if (values['delays-ms'] !== undefined && !values.race) throw new Error('--delays-ms requires race mode.');
@@ -274,7 +298,7 @@ async function main() {
   console.log(json(result));
   const stderr = new console.Console(process.stderr);
   stderr.log(`${result.mode} ${result.experiment}`);
-  stderr.table([{ attempts: result.attempts, completeTraces: result.successes, failures: result.failures }]);
+  stderr.table([{ attempts: result.attempts, successes: result.successes, failures: result.failures }]);
   stderr.log('Monotonic observation differences (ms)');
   stderr.table(result.latencyMs);
   stderr.log('Block timestamp differences (s)');
@@ -283,10 +307,7 @@ async function main() {
     stderr.log('Race outcomes by taker delay');
     stderr.table(result.race);
   }
-  if (result.mode === 'live' && (result.experiment === 'latency' ? result.failures > 0
-    : result.race?.some((row) => row.inconclusive > 0) || result.samples.some((sample) => !sample.reaction))) {
-    process.exitCode = 1;
-  }
+  if (result.mode === 'live' && result.failures > 0) process.exitCode = 1;
 }
 
 main().catch((error: unknown) => { console.error(reason(error)); process.exitCode = 1; });
