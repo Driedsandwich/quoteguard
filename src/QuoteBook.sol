@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {AbstractCallback} from "reactive-lib/abstract-base/AbstractCallback.sol";
-import {DemoToken} from "./DemoToken.sol";
+import {DemoToken} from "./DemoAsset.sol";
 import {QuoteMath} from "./QuoteMath.sol";
 
 contract QuoteBook is AbstractCallback {
