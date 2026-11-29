@@ -1,0 +1,22 @@
+{
+  "chainIds": {
+    "baseSepolia": 84532,
+    "lasna": 5318007,
+    "unichainSepolia": 1301
+  },
+  "systemContract": "0x8888888888888888888888888888888888888888",
+  "callbackProxy": "0x775c9B990ADe401060B78D0e98684eEf8d2466C1",
+  "addresses": {
+    "pricePool": "0x2570adF0136FE6DC552dEF671737208753d255f8",
+    "reactive": "0x184778175c2BA99f20E7E8455b276d0E081A4cfB",
+    "quoteBook": "0xe72510C53C858f732A1D307FCCbcf9aF1749341A"
+  },
+  "transactions": {
+    "pricePool": "0x17ea85635ee9ac1874969fbabd066744bd5d581676da668bc142950200899897",
+    "reactive": "0x8387ce6f3b8705fb2e0ae8274ada0f38ca045bbb1a5ef468062a3fc23a13472b",
+    "quoteBook": "0xc5fe3b4ed3da4ad9578b4d1ad58b3505a5f709eb82e1f2f0b3e9e46cf4af16ef",
+    "setBook": "0x8d25f9a2520d7665bbb93977bdb621c8552ba91e559b82dd3d7ede960659bb6b",
+    "reactiveDeposit": "0x2261f6fa700147c4f029c5e4dfe5f85209ee1f8e1ab904601bcd7d1d04cfed90",
+    "bookDeposit": "0x9284415594624bb442bc527b451fdb5986f0c53ffbbda7b1fc900813a625d48a"
+  }
+}

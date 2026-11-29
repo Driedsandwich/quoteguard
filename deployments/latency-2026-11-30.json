@@ -1,0 +1,269 @@
+{
+  "version": 2,
+  "mode": "live",
+  "experiment": "latency",
+  "attempts": 5,
+  "successes": 4,
+  "failures": 1,
+  "latencyMs": {
+    "baseToCancel": {
+      "n": 4,
+      "median": 2229.483874999999,
+      "p95": 2393.772541999999
+    },
+    "submitToBase": {
+      "n": 5,
+      "median": 379.6965830000008,
+      "p95": 393.7699169999978
+    },
+    "baseToReaction": {
+      "n": 4,
+      "median": 2838.9290415000023,
+      "p95": 3173.4312919999975
+    },
+    "reactionToCancel": {
+      "n": 4,
+      "median": -615.5930630000021,
+      "p95": 120.562417000001
+    },
+    "submitToCancel": {
+      "n": 4,
+      "median": 2614.663291499999,
+      "p95": 2772.241750000001
+    }
+  },
+  "blockDeltaSec": {
+    "baseToCancel": {
+      "n": 4,
+      "median": 2,
+      "p95": 3
+    },
+    "baseToReaction": {
+      "n": 4,
+      "median": -0.5,
+      "p95": 0
+    },
+    "reactionToCancel": {
+      "n": 4,
+      "median": 3,
+      "p95": 3
+    }
+  },
+  "samples": [
+    {
+      "run": 1,
+      "failures": [],
+      "seq": "1",
+      "side": "sell",
+      "oldPrice": "100",
+      "nextPrice": "125",
+      "orderId": "1",
+      "sent": {
+        "monotonicMs": 15169.650459,
+        "utc": "2026-11-29T16:32:28.557Z",
+        "transactionHash": "0x54420ba53c46f7729a1efd35bca21c06bd2e182cec5a67878aedc2afd32ae624"
+      },
+      "origin": {
+        "chainId": 84532,
+        "blockNumber": "65240401",
+        "blockHash": "0x95d688ad55802d135929187014b0bc1921a3f7acb7abcd32f8a5512dd0a87f5d",
+        "blockTimestampSec": "1795969949",
+        "transactionIndex": 3,
+        "transactionHash": "0x54420ba53c46f7729a1efd35bca21c06bd2e182cec5a67878aedc2afd32ae624",
+        "monotonicMs": 15560.312709
+      },
+      "destination": {
+        "chainId": 1301,
+        "blockNumber": "69117523",
+        "blockHash": "0x42644c5e6772533ac7b084a3dfc797c6e411373a54190523c30599cf40e6eda5",
+        "blockTimestampSec": "1795969951",
+        "transactionIndex": 1,
+        "transactionHash": "0x5d5358dbba6da03f43bb5721932f7e6fc96c7350a44886fb50c3a209f2d2a5e5",
+        "monotonicMs": 17777.049959,
+        "outcome": "applied",
+        "action": "cancel",
+        "referencePrice": "125",
+        "expectedRevision": "1"
+      },
+      "reaction": {
+        "chainId": 5318007,
+        "blockNumber": "9549186",
+        "blockHash": "0x4482dae58337d8f142a94a6945a3af95739a582f310228a444c29fe3539e65fa",
+        "blockTimestampSec": "1795969948",
+        "transactionIndex": 1,
+        "transactionHash": "0x41558f45f7cb0066692f7efd5fd00ce0ce4456e9b16f9ee7c7f650326c9713fb",
+        "monotonicMs": 18726.898667
+      }
+    },
+    {
+      "run": 2,
+      "failures": [],
+      "seq": "2",
+      "side": "buy",
+      "oldPrice": "125",
+      "nextPrice": "100",
+      "orderId": "2",
+      "sent": {
+        "monotonicMs": 23181.612709,
+        "utc": "2026-11-29T16:32:36.569Z",
+        "transactionHash": "0x4071c43f0c2064669bc446b7d88bd3c97a2df920e28410e3b6de3922f9e1a297"
+      },
+      "origin": {
+        "chainId": 84532,
+        "blockNumber": "65240441",
+        "blockHash": "0x0f9f9dfb893c870b4f09e40f41d9e279d244cde26059d03d2153fd4da2c08086",
+        "blockTimestampSec": "1795969957",
+        "transactionIndex": 2,
+        "transactionHash": "0x4071c43f0c2064669bc446b7d88bd3c97a2df920e28410e3b6de3922f9e1a297",
+        "monotonicMs": 23561.309292
+      },
+      "destination": {
+        "chainId": 1301,
+        "blockNumber": "69117531",
+        "blockHash": "0xa0fb4727d807ccd430218b50a904beff4f58a15301244b502e1e2b4a1cc9ea93",
+        "blockTimestampSec": "1795969959",
+        "transactionIndex": 1,
+        "transactionHash": "0xdc0b4085d2a02fd855cad05bca0cc2a94d0ebd3a7959d41a1e52831e555ef642",
+        "monotonicMs": 25803.539792,
+        "outcome": "applied",
+        "action": "cancel",
+        "referencePrice": "100",
+        "expectedRevision": "1"
+      },
+      "reaction": {
+        "chainId": 5318007,
+        "blockNumber": "9549193",
+        "blockHash": "0xa7e2d076bd583e2ee11b5fbf08398d6be30e4d79afb575788e0fb62d484c6f48",
+        "blockTimestampSec": "1795969956",
+        "transactionIndex": 1,
+        "transactionHash": "0xb5412f3ea7a9921b36fda10afbfc33cc6e79d267ba261a9bdef3dfb3c708c3f5",
+        "monotonicMs": 26734.740584
+      }
+    },
+    {
+      "run": 3,
+      "failures": [],
+      "seq": "3",
+      "side": "sell",
+      "oldPrice": "100",
+      "nextPrice": "125",
+      "orderId": "3",
+      "sent": {
+        "monotonicMs": 30238.35675,
+        "utc": "2026-11-29T16:32:43.625Z",
+        "transactionHash": "0xa0d338375dec7ff3aecdacae67dff3534f80b7f68171e6506e7750994740f2b8"
+      },
+      "origin": {
+        "chainId": 84532,
+        "blockNumber": "65240476",
+        "blockHash": "0xd5e7e703e322667361b49ddac7b88a6da34c12a462b662037d427491b5474830",
+        "blockTimestampSec": "1795969964",
+        "transactionIndex": 3,
+        "transactionHash": "0xa0d338375dec7ff3aecdacae67dff3534f80b7f68171e6506e7750994740f2b8",
+        "monotonicMs": 30570.667959
+      },
+      "destination": {
+        "chainId": 1301,
+        "blockNumber": "69117538",
+        "blockHash": "0x103f79d488b2b972241f89ae094f430c86328294bba909150746691114252fc6",
+        "blockTimestampSec": "1795969966",
+        "transactionIndex": 1,
+        "transactionHash": "0xbc7e6e8473154e90c61f7625c544a3c2048361e4cfbd6729aa3f5555fe7c004b",
+        "monotonicMs": 32781.95475,
+        "outcome": "applied",
+        "action": "cancel",
+        "referencePrice": "125",
+        "expectedRevision": "1"
+      },
+      "reaction": {
+        "chainId": 5318007,
+        "blockNumber": "9549200",
+        "blockHash": "0x93bc76b2736b0a2ef0976b73a157ae88dcef8f88c019030fa327c90a699df0f9",
+        "blockTimestampSec": "1795969964",
+        "transactionIndex": 1,
+        "transactionHash": "0xca5821f684cf41b0f5114b1184bfcf2fe1b6b7a55a57576b4209e7fed1cda57c",
+        "monotonicMs": 33081.940084
+      }
+    },
+    {
+      "run": 4,
+      "failures": [],
+      "seq": "4",
+      "side": "buy",
+      "oldPrice": "125",
+      "nextPrice": "100",
+      "orderId": "4",
+      "sent": {
+        "monotonicMs": 37012.013667,
+        "utc": "2026-11-29T16:32:50.399Z",
+        "transactionHash": "0x145757d125998855c657b452950acacc60154df262cf735d9b0512374f14115c"
+      },
+      "origin": {
+        "chainId": 84532,
+        "blockNumber": "65240510",
+        "blockHash": "0x754976d68c15112cad04075634195c3802ba0de74807b5fbd871202c8a513de3",
+        "blockTimestampSec": "1795969970",
+        "transactionIndex": 5,
+        "transactionHash": "0x145757d125998855c657b452950acacc60154df262cf735d9b0512374f14115c",
+        "monotonicMs": 37390.482875
+      },
+      "destination": {
+        "chainId": 1301,
+        "blockNumber": "69117545",
+        "blockHash": "0xdb64f296e085731d57fde2e27100a64eb9456f342fe5029a531bc02e498548f0",
+        "blockTimestampSec": "1795969973",
+        "transactionIndex": 1,
+        "transactionHash": "0x6971b29cd00d58138e48e0a1b0fcfffefeb2b83e537c0e336e7a94081c7c466b",
+        "monotonicMs": 39784.255417,
+        "outcome": "applied",
+        "action": "cancel",
+        "referencePrice": "100",
+        "expectedRevision": "1"
+      },
+      "reaction": {
+        "chainId": 5318007,
+        "blockNumber": "9549206",
+        "blockHash": "0xe67af26f44c1a5be1a84a7c89e474829b7f8bd57246d233edb0344c30827e3d5",
+        "blockTimestampSec": "1795969970",
+        "transactionIndex": 1,
+        "transactionHash": "0xe11e4cdb4d7cfb40b3438e66a3b7a7e5c14af89ac906864bcedffddaf7806126",
+        "monotonicMs": 39663.693
+      }
+    },
+    {
+      "run": 5,
+      "failures": [
+        {
+          "stage": "observeUnichain",
+          "reason": "Matching Unichain Protection log timed out."
+        }
+      ],
+      "seq": "5",
+      "side": "sell",
+      "oldPrice": "100",
+      "nextPrice": "125",
+      "orderId": "5",
+      "sent": {
+        "monotonicMs": 43168.427292,
+        "utc": "2026-11-29T16:32:56.556Z",
+        "transactionHash": "0x2189b9d70a8794a7ee25bd369568f58cbb20a7ae170aaa250f9f403e7a552ce8"
+      },
+      "origin": {
+        "chainId": 84532,
+        "blockNumber": "65240541",
+        "blockHash": "0xfaa108b09f31c7026e246ec2cb7aa78a94a8ae787bd98390673bac2d5b1201ea",
+        "blockTimestampSec": "1795969977",
+        "transactionIndex": 2,
+        "transactionHash": "0x2189b9d70a8794a7ee25bd369568f58cbb20a7ae170aaa250f9f403e7a552ce8",
+        "monotonicMs": 43562.197209
+      },
+      "reactionObservationIssue": "Matching Lasna reaction log was unavailable during the trial."
+    }
+  ],
+  "contracts": {
+    "pricePool": "0x2570adF0136FE6DC552dEF671737208753d255f8",
+    "quoteBook": "0xe72510C53C858f732A1D307FCCbcf9aF1749341A",
+    "reactive": "0x184778175c2BA99f20E7E8455b276d0E081A4cfB"
+  },
+  "maker": "0x1bBAe88f1d11b9Fd5828D912F7ffD26653f2aF0a"
+}
