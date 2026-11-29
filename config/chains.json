@@ -1,11 +1,11 @@
 {
   "source": "https://dev.reactive.network/origins-and-destinations and https://dev.reactive.network/reactive-mainnet (read 2026-11-26)",
-  "reactive": { "name": "Reactive Lasna", "chainId": 5318007, "rpc": "https://lasna-rpc.rnk.dev/", "systemContract": "0x8888888888888888888888888888888888888888", "defaultService": "0x0000000000000000000000000000000000fffFfF", "explorer": "https://lasna.reactscan.net/" },
+  "reactive": { "name": "Reactive Lasna", "chainId": 5318007, "rpc": "https://lasna-rpc.rnk.dev/", "systemContract": "0x8888888888888888888888888888888888888888", "explorer": "https://lasna.reactscan.net/" },
   "destinations": {
     "baseSepolia": { "chainId": 84532, "callbackProxy": "0x476F44b11F5C942c58f4c8E3d0300E5710743585" },
     "ethereumSepolia": { "chainId": 11155111, "callbackProxy": "0xAa14d9Cd0f788Ca23d11805986C1d8bd035D23b4" },
     "unichainSepolia": { "chainId": 1301, "callbackProxy": "0x775c9B990ADe401060B78D0e98684eEf8d2466C1" }
   },
   "lreactFaucet": { "ethereumSepolia": "0x9b9BB25f1A81078C544C829c5EB7822d747Cf434", "baseSepolia": "0x2afaFD298b23b62760711756088F75B7409f5967", "rate": "1 ETH -> 100 lREACT, max 5 ETH per tx" },
-  "reactiveLib": { "repo": "Reactive-Network/reactive-lib", "tag": "v0.1.1", "note": "same commit pinned by Reactive-Network/reactive-smart-contract-demos (2026-10-07)" }
+  "reactiveLib": { "repo": "Reactive-Network/reactive-lib-omni", "tag": "v0.1.0" }
 }

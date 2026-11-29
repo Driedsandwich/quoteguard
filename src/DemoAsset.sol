@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity ^0.8.29;
 
 /// @notice Zero-decimal test tokens. Each address can claim once.
 contract DemoToken {

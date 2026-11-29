@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity ^0.8.29;
 
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
-import {IReactive} from "reactive-lib/interfaces/IReactive.sol";
-import {IPayer} from "reactive-lib/interfaces/IPayer.sol";
+import {AbstractPayer} from "@reactive/src/base/AbstractPayer.sol";
+import {AbstractCallback} from "@reactive/src/base/AbstractCallback.sol";
+import {IReactive} from "@reactive/src/interfaces/IReactive.sol";
+import {IPayable} from "@reactive/src/interfaces/IPayable.sol";
+import {IPayer} from "@reactive/src/interfaces/IPayer.sol";
+import {ISystemContract} from "@reactive/src/interfaces/ISystemContract.sol";
 import {PricePool} from "../src/PricePool.sol";
 import {QuoteBook} from "../src/QuoteBook.sol";
 import {QuoteGuardReactive} from "../src/QuoteGuardReactive.sol";
@@ -13,14 +17,25 @@ import {QuoteMath} from "../src/QuoteMath.sol";
 contract MockBilling {
     error OutstandingDebt(address beneficiary);
     mapping(address => uint256) public debt;
+    mapping(address => uint256) public reserves;
 
     function setDebt(address beneficiary, uint256 amount) external {
         debt[beneficiary] = amount;
     }
 
     receive() external payable {
-        uint256 due = debt[msg.sender];
-        debt[msg.sender] = msg.value < due ? due - msg.value : 0;
+        _credit(msg.sender);
+    }
+
+    function depositTo(address beneficiary) external payable {
+        _credit(beneficiary);
+    }
+
+    function _credit(address beneficiary) private {
+        uint256 due = debt[beneficiary];
+        uint256 repaid = msg.value < due ? msg.value : due;
+        debt[beneficiary] = due - repaid;
+        reserves[beneficiary] += msg.value - repaid;
     }
 
     function requirePaid(address beneficiary) internal view {
@@ -28,7 +43,11 @@ contract MockBilling {
     }
 }
 
-contract MockService is MockBilling {
+contract MockSystem is MockBilling {
+    event CallbackRequested(
+        address indexed sender, uint256 indexed chainId, address indexed recipient, uint64 gasLimit, bytes payload
+    );
+
     struct Filter {
         uint256 chain;
         address source;
@@ -45,13 +64,30 @@ contract MockService is MockBilling {
         filters[msg.sender][count[msg.sender]++] = Filter(chain, source, t0, t1, t2, t3);
     }
 
+    function unsubscribe(uint256 chain, address source, uint256 t0, uint256 t1, uint256 t2, uint256 t3) external {
+        bytes32 matchHash = keccak256(abi.encode(Filter(chain, source, t0, t1, t2, t3)));
+        uint256 length = count[msg.sender];
+        for (uint256 i; i < length; ++i) {
+            if (keccak256(abi.encode(filters[msg.sender][i])) == matchHash) {
+                filters[msg.sender][i] = filters[msg.sender][length - 1];
+                delete filters[msg.sender][length - 1];
+                count[msg.sender] = length - 1;
+                return;
+            }
+        }
+    }
+
     function filter(address subscriber, uint256 index) external view returns (Filter memory) {
         return filters[subscriber][index];
     }
 
-    function dispatch(address subscriber, IReactive reactVm, IReactive.LogRecord memory log) external {
-        requirePaid(subscriber);
-        reactVm.react(log);
+    function requestCallbackV_1_0(ISystemContract.CallbackConfiguration_V_1_0 calldata config) external {
+        emit CallbackRequested(msg.sender, config.chainId, config.recipient, config.gasLimit, config.payload);
+    }
+
+    function dispatch(IReactive subscriber, IReactive.LogRecord calldata log) external {
+        requirePaid(address(subscriber));
+        subscriber.react(log);
     }
 }
 
@@ -65,30 +101,34 @@ contract MockProxy is MockBilling {
         overhead = amount;
     }
 
-    function deliver(address destination, uint64 limit, bytes memory payload, address deployer) external {
+    function deliver(address destination, uint64 limit, bytes memory payload, address reactive_) external {
         requirePaid(destination);
         if (limit <= overhead) revert GasLimitBelowOverhead();
         require(payload.length >= 36);
-        assembly ("memory-safe") { mstore(add(payload, 36), deployer) }
+        assembly ("memory-safe") { mstore(add(payload, 36), reactive_) }
         (bool success, bytes memory result) = destination.call{gas: limit - overhead}(payload);
         if (!success) {
             assembly ("memory-safe") { revert(add(result, 32), mload(result)) }
         }
-        IPayer(payable(destination)).pay(DELIVERY_FEE);
+        uint256 reserved = reserves[destination];
+        uint256 shortfall = reserved < DELIVERY_FEE ? DELIVERY_FEE - reserved : 0;
+        IPayer(payable(destination)).pay(shortfall);
+        reserves[destination] -= DELIVERY_FEE;
     }
 }
 
 abstract contract Fixture is Test {
-    address internal constant PINNED_SERVICE = 0x0000000000000000000000000000000000fffFfF;
-    address internal constant CONFIG_SYSTEM = 0x8888888888888888888888888888888888888888;
+    address internal constant SYSTEM_ADDRESS = 0x8888888888888888888888888888888888888888;
     address internal constant PROXY = 0x775c9B990ADe401060B78D0e98684eEf8d2466C1;
-    address internal constant RVM_ID = address(0xA11CE);
+    address internal constant BOOK_OWNER = address(0xA11CE);
     address internal constant MAKER = address(0xB0B);
     address internal constant TAKER = address(0xCAFE);
-    bytes32 internal constant CALLBACK = keccak256("Callback(uint256,address,uint64,bytes)");
+    bytes32 internal constant CALLBACK_REQUEST = keccak256("CallbackRequested(address,uint256,address,uint64,bytes)");
     bytes32 internal constant SNAPSHOT =
         keccak256("OrderSnapshot(uint256,address,uint8,bool,bool,uint128,uint16,bool,uint64,bool)");
     bytes32 internal constant PRICE = keccak256("Price(uint256,uint256)");
+    bytes32 internal constant PROTECTION_REQUEST =
+        keccak256("ProtectionRequested(uint256,uint256,bytes32,uint8,uint64)");
     bytes32 internal constant PROTECTION =
         keccak256("Protection(uint256,uint256,bytes32,uint8,uint8,uint128,uint128,uint64)");
     bytes32 internal constant ORIGIN_HASH = bytes32(uint256(0x1234));
@@ -96,29 +136,27 @@ abstract contract Fixture is Test {
 
     PricePool internal pool;
     QuoteBook internal book;
-    QuoteGuardReactive internal network;
-    QuoteGuardReactive internal mirror;
-    MockService internal service = MockService(payable(PINNED_SERVICE));
+    QuoteGuardReactive internal guard;
+    MockSystem internal system = MockSystem(payable(SYSTEM_ADDRESS));
     MockProxy internal proxy = MockProxy(payable(PROXY));
 
     function setUp() public virtual {
+        vm.etch(SYSTEM_ADDRESS, address(new MockSystem()).code);
         vm.etch(PROXY, address(new MockProxy()).code);
         proxy.setOverhead(25_000);
         pool = new PricePool(address(this));
-        vm.deal(RVM_ID, 1 ether);
-        vm.prank(RVM_ID);
-        book = new QuoteBook{value: 1 ether}(PROXY);
-        vm.etch(CONFIG_SYSTEM, address(new MockService()).code);
-        mirror = new QuoteGuardReactive(address(pool), address(book));
-        vm.etch(PINNED_SERVICE, address(new MockService()).code);
-        network = new QuoteGuardReactive{value: 1 wei}(address(pool), address(book));
+        guard = new QuoteGuardReactive{value: 1 wei}(address(pool));
+        vm.deal(BOOK_OWNER, 1 ether);
+        vm.prank(BOOK_OWNER);
+        book = new QuoteBook{value: 1 ether}(IPayable(payable(PROXY)), address(guard));
+        guard.setBook(address(book));
         allowMaker(MAKER);
         fundTrader(MAKER);
         fundTrader(TAKER);
     }
 
     function allowMaker(address maker) internal {
-        vm.prank(RVM_ID);
+        vm.prank(BOOK_OWNER);
         book.setMakerAllowed(maker, true);
     }
 
@@ -133,12 +171,13 @@ abstract contract Fixture is Test {
 
     function orderLog(uint256 id) internal view returns (IReactive.LogRecord memory log) {
         QuoteBook.Order memory order = book.getOrder(id);
-        log.chain_id = 1301;
-        log._contract = address(book);
-        log.topic_0 = uint256(SNAPSHOT);
-        log.topic_1 = id;
-        log.topic_2 = uint256(uint160(order.maker));
-        log.topic_3 = order.slot;
+        log.chainId = 1301;
+        log.contractAddress = address(book);
+        log.topic0 = uint256(SNAPSHOT);
+        log.topic1 = id;
+        log.topic2 = uint256(uint160(order.maker));
+        log.topic3 = order.slot;
+        log.opCode = 4;
         log.data = abi.encode(
             order.status == QuoteBook.Status.Open,
             order.isBid,
@@ -151,12 +190,24 @@ abstract contract Fixture is Test {
     }
 
     function priceLog(uint256 referencePrice, uint256 seq) internal view returns (IReactive.LogRecord memory log) {
-        log.chain_id = 84532;
-        log._contract = address(pool);
-        log.topic_0 = uint256(PRICE);
+        log.chainId = 84532;
+        log.contractAddress = address(pool);
+        log.topic0 = uint256(PRICE);
         log.data = abi.encode(referencePrice, seq);
-        log.block_number = block.number;
-        log.tx_hash = uint256(ORIGIN_HASH);
+        log.blockNumber = block.number;
+        log.opCode = 1;
+        log.txHash = uint256(ORIGIN_HASH);
+    }
+
+    function snapshotRecord(Vm.Log memory snapshot) internal pure returns (IReactive.LogRecord memory log) {
+        log.chainId = 1301;
+        log.contractAddress = snapshot.emitter;
+        log.topic0 = uint256(snapshot.topics[0]);
+        log.topic1 = uint256(snapshot.topics[1]);
+        log.topic2 = uint256(snapshot.topics[2]);
+        log.topic3 = uint256(snapshot.topics[3]);
+        log.opCode = snapshot.topics.length;
+        log.data = snapshot.data;
     }
 
     function place(bool bid, uint128 price, uint128 quantity, uint16 bps, bool reprice) internal returns (uint256) {
@@ -166,22 +217,22 @@ abstract contract Fixture is Test {
 
     function reaction(IReactive.LogRecord memory log) internal returns (Vm.Log[] memory) {
         vm.recordLogs();
-        service.dispatch(address(network), mirror, log);
+        system.dispatch(guard, log);
         return vm.getRecordedLogs();
     }
 
     function verifyCallback(Vm.Log memory log) internal view returns (uint64 limit, bytes memory payload) {
-        assertEq(log.emitter, address(mirror));
-        assertEq(log.topics[0], CALLBACK);
-        assertEq(uint256(log.topics[1]), 1301);
-        assertEq(address(uint160(uint256(log.topics[2]))), address(book));
-        limit = uint64(uint256(log.topics[3]));
-        payload = abi.decode(log.data, (bytes));
+        assertEq(log.emitter, SYSTEM_ADDRESS);
+        assertEq(log.topics[0], CALLBACK_REQUEST);
+        assertEq(address(uint160(uint256(log.topics[1]))), address(guard));
+        assertEq(uint256(log.topics[2]), 1301);
+        assertEq(address(uint160(uint256(log.topics[3]))), address(book));
+        (limit, payload) = abi.decode(log.data, (uint64, bytes));
     }
 
     function deliver(Vm.Log memory log) internal {
         (uint64 limit, bytes memory payload) = verifyCallback(log);
-        proxy.deliver(address(book), limit, payload, RVM_ID);
+        proxy.deliver(address(book), limit, payload, address(guard));
     }
 
     function syncOrder(uint256 id) internal {
@@ -207,18 +258,17 @@ contract QuoteGuardTest is Fixture {
         assertEq(vm.parseJsonUint(json, ".destinations.unichainSepolia.chainId"), 1301);
         assertEq(vm.parseJsonUint(json, ".reactive.chainId"), 5318007);
         assertEq(vm.parseJsonAddress(json, ".destinations.unichainSepolia.callbackProxy"), PROXY);
-        assertEq(vm.parseJsonAddress(json, ".reactive.systemContract"), CONFIG_SYSTEM);
-        assertEq(vm.parseJsonAddress(json, ".reactive.defaultService"), PINNED_SERVICE);
+        assertEq(vm.parseJsonAddress(json, ".reactive.systemContract"), SYSTEM_ADDRESS);
+        assertEq(vm.parseJsonString(json, ".reactiveLib.tag"), "v0.1.0");
     }
 
-    function testSubscriptionsAreExactAndOnlyOnNetwork() public view {
-        assertFalse(network.isReactiveVm());
-        assertTrue(mirror.isReactiveVm());
-        assertEq(network.billingService(), PINNED_SERVICE);
-        assertEq(service.count(address(network)), 2);
-        assertEq(service.count(address(mirror)), 0);
-        MockService.Filter memory a = service.filter(address(network), 0);
-        MockService.Filter memory b = service.filter(address(network), 1);
+    function testSubscriptionsAreExactAndUseOmniSystem() public view {
+        assertEq(address(guard._SERVICE_PROVIDER()), SYSTEM_ADDRESS);
+        assertEq(address(book._SERVICE_PROVIDER()), PROXY);
+        assertEq(book._CALLBACK_SENDER(), address(guard));
+        assertEq(system.count(address(guard)), 2);
+        MockSystem.Filter memory a = system.filter(address(guard), 0);
+        MockSystem.Filter memory b = system.filter(address(guard), 1);
         assertEq(a.chain, 84532);
         assertEq(a.source, address(pool));
         assertEq(a.topic0, uint256(PRICE));
@@ -233,40 +283,64 @@ contract QuoteGuardTest is Fixture {
         assertEq(b.topic3, IGNORE);
     }
 
-    function testOtherSystemCodeDoesNotOverrideVmDetection() public {
-        assertGt(CONFIG_SYSTEM.code.length, 0);
-        assertTrue(mirror.isReactiveVm());
-        assertEq(MockService(payable(CONFIG_SYSTEM)).count(address(mirror)), 0);
-        mirror.react(priceLog(90, 1));
-        assertEq(mirror.lastSeq(), 1);
-        assertEq(network.lastSeq(), 0);
-        assertEq(network.lastPrice(), 0);
-        assertEq(network.lastOriginTx(), bytes32(0));
-        assertEq(address(network).balance, 1 wei);
-        assertEq(address(book).balance, 1 ether);
+    function testMockUnsubscribeRequiresAllSixFields() public {
+        vm.startPrank(address(guard));
+        system.unsubscribe(84532, address(pool), uint256(PRICE), IGNORE, IGNORE, 0);
+        assertEq(system.count(address(guard)), 2);
+        system.unsubscribe(84532, address(pool), uint256(PRICE), IGNORE, IGNORE, IGNORE);
+        vm.stopPrank();
+        assertEq(system.count(address(guard)), 1);
+        assertEq(system.filter(address(guard), 0).source, address(book));
     }
 
-    function testReactOutsideVmReverts() public {
-        vm.expectRevert(bytes("VM only"));
-        network.react(priceLog(90, 1));
+    function testOwnerBindsBookOnceAndStartsExactSubscription() public {
+        QuoteGuardReactive pending = new QuoteGuardReactive(address(pool));
+        assertEq(pending.book(), address(0));
+        assertEq(system.count(address(pending)), 1);
+        system.dispatch(pending, priceLog(90, 1));
+        assertEq(pending.lastSeq(), 1);
+        assertEq(pending.lastPrice(), 90);
+        assertEq(pending.lastOriginTx(), ORIGIN_HASH);
+
+        QuoteBook destination = new QuoteBook(IPayable(payable(PROXY)), address(pending));
+        vm.prank(TAKER);
+        vm.expectRevert(QuoteGuardReactive.NotOwner.selector);
+        pending.setBook(address(destination));
+        vm.expectRevert(QuoteGuardReactive.InvalidEndpoint.selector);
+        pending.setBook(address(0));
+        assertEq(system.count(address(pending)), 1);
+        pending.setBook(address(destination));
+        assertEq(system.filter(address(pending), 1).source, address(destination));
+        vm.expectRevert(QuoteGuardReactive.BookAlreadySet.selector);
+        pending.setBook(address(book));
+        assertEq(pending.book(), address(destination));
+        assertEq(system.count(address(pending)), 2);
+    }
+
+    function testReactRequiresOmniSystem() public {
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, address(this), SYSTEM_ADDRESS));
+        guard.react(priceLog(90, 1));
     }
 
     function testRejectsWrongChainEmitterTopicAndBadPriceRecord() public {
         IReactive.LogRecord memory log = priceLog(80, 1);
-        log.chain_id = 1;
+        log.chainId = 1;
         assertEq(reaction(log).length, 0);
-        log.chain_id = 84532;
-        log._contract = TAKER;
+        log.chainId = 84532;
+        log.contractAddress = TAKER;
         assertEq(reaction(log).length, 0);
-        log._contract = address(pool);
-        log.topic_0 = 0;
+        log.contractAddress = address(pool);
+        log.topic0 = 0;
         assertEq(reaction(log).length, 0);
-        log.topic_0 = uint256(PRICE);
+        log.topic0 = uint256(PRICE);
+        log.opCode = 0;
+        assertEq(reaction(log).length, 0);
+        log.opCode = 1;
         log.data = hex"00";
         assertEq(reaction(log).length, 0);
         assertEq(reaction(priceLog(0, 1)).length, 0);
         assertEq(reaction(priceLog(uint256(type(uint128).max) + 1, 1)).length, 0);
-        assertEq(mirror.lastSeq(), 0);
+        assertEq(guard.lastSeq(), 0);
     }
 
     function testPoolEnforcesWriterSequenceAndPositiveChange() public {
@@ -306,18 +380,29 @@ contract QuoteGuardTest is Fixture {
     }
 
     function testCompletePriceEventToCancelAndRefund() public {
+        vm.recordLogs();
         uint256 id = place(false, 100, 3, 100, false);
-        syncOrder(id);
+        IReactive.LogRecord memory snapshot = snapshotRecord(vm.getRecordedLogs()[0]);
+        assertEq(reaction(snapshot).length, 0);
         uint256 afterEscrow = book.baseToken().balanceOf(MAKER);
         vm.recordLogs();
         pool.updatePrice(120, 1);
         Vm.Log memory eventLog = vm.getRecordedLogs()[0];
         IReactive.LogRecord memory log = priceLog(120, 1);
-        log._contract = eventLog.emitter;
-        log.topic_0 = uint256(eventLog.topics[0]);
+        log.contractAddress = eventLog.emitter;
+        log.topic0 = uint256(eventLog.topics[0]);
+        log.opCode = eventLog.topics.length;
         log.data = eventLog.data;
         Vm.Log[] memory calls = reaction(log);
         assertEq(calls.length, 2);
+        assertEq(calls[0].emitter, address(guard));
+        assertEq(calls[0].topics[0], PROTECTION_REQUEST);
+        assertEq(uint256(calls[0].topics[1]), id);
+        assertEq(uint256(calls[0].topics[2]), 1);
+        assertEq(calls[0].topics[3], ORIGIN_HASH);
+        assertEq(guard.lastSeq(), 1);
+        assertEq(guard.lastPrice(), 120);
+        assertEq(guard.lastOriginTx(), ORIGIN_HASH);
         (uint64 limit, bytes memory payload) = verifyCallback(calls[1]);
         assertEq(limit, 1_000_000);
         assertEq(payload, abi.encodeCall(QuoteBook.cancel, (address(0), id, 1, 120, 1, ORIGIN_HASH)));
@@ -338,14 +423,7 @@ contract QuoteGuardTest is Fixture {
         assertEq(snapshot.topics[0], SNAPSHOT);
         assertEq(uint256(snapshot.topics[1]), id);
         assertEq(address(uint160(uint256(snapshot.topics[2]))), MAKER);
-        IReactive.LogRecord memory log;
-        log.chain_id = 1301;
-        log._contract = snapshot.emitter;
-        log.topic_0 = uint256(snapshot.topics[0]);
-        log.topic_1 = uint256(snapshot.topics[1]);
-        log.topic_2 = uint256(snapshot.topics[2]);
-        log.topic_3 = uint256(snapshot.topics[3]);
-        log.data = snapshot.data;
+        IReactive.LogRecord memory log = snapshotRecord(snapshot);
         Vm.Log[] memory calls = reaction(log);
         assertEq(calls.length, 1);
         (uint64 limit, bytes memory payload) = verifyCallback(calls[0]);
@@ -428,30 +506,34 @@ contract QuoteGuardTest is Fixture {
         assertEq(book.baseToken().balanceOf(TAKER), 1_000_002);
     }
 
-    function testCallbackRequiresProxyAndRvmIdForBothActionsAndAck() public {
-        vm.expectRevert(bytes("Authorized sender only"));
-        book.cancel(RVM_ID, 1, 1, 120, 1, ORIGIN_HASH);
-        vm.expectRevert(bytes("Authorized sender only"));
-        book.reprice(RVM_ID, 1, 1, 120, 1, ORIGIN_HASH);
-        vm.expectRevert(bytes("Authorized sender only"));
-        book.acknowledge(RVM_ID, 1);
+    function testCallbackRequiresProxyAndReactiveContractForBothActionsAndAck() public {
+        address otherGuard = address(new QuoteGuardReactive(address(pool)));
+        bytes memory wrongProxy = abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, address(this), PROXY);
+        bytes memory wrongSender =
+            abi.encodeWithSelector(AbstractCallback.CallbackNotAuthorized.selector, otherGuard, address(guard));
+        vm.expectRevert(wrongProxy);
+        book.cancel(address(guard), 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(wrongProxy);
+        book.reprice(address(guard), 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(wrongProxy);
+        book.acknowledge(address(guard), 1);
         vm.startPrank(PROXY);
-        vm.expectRevert(bytes("Authorized RVM ID only"));
-        book.cancel(TAKER, 1, 1, 120, 1, ORIGIN_HASH);
-        vm.expectRevert(bytes("Authorized RVM ID only"));
-        book.reprice(TAKER, 1, 1, 120, 1, ORIGIN_HASH);
-        vm.expectRevert(bytes("Authorized RVM ID only"));
-        book.acknowledge(TAKER, 1);
+        vm.expectRevert(wrongSender);
+        book.cancel(otherGuard, 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(wrongSender);
+        book.reprice(otherGuard, 1, 1, 120, 1, ORIGIN_HASH);
+        vm.expectRevert(wrongSender);
+        book.acknowledge(otherGuard, 1);
         vm.stopPrank();
     }
 
     function testCallbackRevalidatesLimitAndSettings() public {
         uint256 id = place(false, 99, 2, 100, false);
         vm.startPrank(PROXY);
-        book.cancel(RVM_ID, id, 1, 100, 1, ORIGIN_HASH);
-        book.reprice(RVM_ID, id, 1, 150, 1, ORIGIN_HASH);
-        book.cancel(RVM_ID, id, 1, 0, 1, ORIGIN_HASH);
-        book.cancel(RVM_ID, id, 2, 150, 1, ORIGIN_HASH);
+        book.cancel(address(guard), id, 1, 100, 1, ORIGIN_HASH);
+        book.reprice(address(guard), id, 1, 150, 1, ORIGIN_HASH);
+        book.cancel(address(guard), id, 1, 0, 1, ORIGIN_HASH);
+        book.cancel(address(guard), id, 2, 150, 1, ORIGIN_HASH);
         vm.stopPrank();
         assertEq(uint256(book.getOrder(id).status), uint256(QuoteBook.Status.Open));
         assertEq(book.getOrder(id).referenceSeq, 0);
@@ -490,7 +572,7 @@ contract QuoteGuardTest is Fixture {
         assertEq(reaction(old).length, 0);
         deliver(logs[1]);
         vm.prank(PROXY);
-        book.acknowledge(RVM_ID, next); // A delayed ACK cannot mark a closed order mirrored.
+        book.acknowledge(address(guard), next); // A delayed ACK cannot mark a closed order mirrored.
         assertEq(uint256(book.getOrder(next).status), uint256(QuoteBook.Status.Cancelled));
         assertFalse(book.getOrder(next).mirrored);
     }
@@ -527,16 +609,16 @@ contract QuoteGuardTest is Fixture {
         vm.expectRevert(QuoteBook.MakerLimitReached.selector);
         place(true, 100, 1, 100, false);
         vm.prank(PROXY);
-        book.reprice(RVM_ID, second, 1, 80, 1, ORIGIN_HASH);
+        book.reprice(address(guard), second, 1, 80, 1, ORIGIN_HASH);
         assertEq(book.makerOpenCount(MAKER), 2);
         vm.prank(TAKER);
         book.fill(first, 1, 100);
         assertEq(book.makerOpenCount(MAKER), 1);
         uint256 third = place(true, 100, 1, 100, false);
         vm.prank(PROXY);
-        book.cancel(RVM_ID, third, 1, 80, 1, ORIGIN_HASH);
+        book.cancel(address(guard), third, 1, 80, 1, ORIGIN_HASH);
         assertEq(book.makerOpenCount(MAKER), 1);
-        vm.prank(RVM_ID);
+        vm.prank(BOOK_OWNER);
         book.setMakerAllowed(MAKER, false);
         vm.prank(MAKER);
         book.cancelOwn(second);
@@ -576,18 +658,37 @@ contract QuoteGuardTest is Fixture {
     function testReactiveDebtBlocksUntilFullyFundedAndCovered() public {
         uint256 id = place(false, 100, 1, 100, false);
         IReactive.LogRecord memory orderRecord = orderLog(id);
-        service.setDebt(address(network), 3 wei);
-        vm.deal(address(network), 2 wei);
-        vm.expectRevert(bytes("Insufficient funds"));
-        network.coverDebt();
-        vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(network)));
-        service.dispatch(address(network), mirror, orderRecord);
-        (bool funded,) = address(network).call{value: 2 wei}("");
+        system.setDebt(address(guard), 3 wei);
+        vm.deal(address(guard), 2 wei);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.InsufficientFunds.selector, 3 wei, 2 wei));
+        guard.coverDebt();
+        vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(guard)));
+        system.dispatch(guard, orderRecord);
+        (bool funded,) = address(guard).call{value: 2 wei}("");
         assertTrue(funded);
-        network.coverDebt();
-        assertEq(service.debt(address(network)), 0);
-        assertEq(address(network).balance, 1 wei);
+        assertEq(system.debt(address(guard)), 3 wei);
+        vm.prank(TAKER);
+        vm.expectRevert(QuoteGuardReactive.NotOwner.selector);
+        guard.coverDebt();
+        guard.coverDebt();
+        assertEq(system.debt(address(guard)), 0);
+        assertEq(address(guard).balance, 1 wei);
         syncOrder(id);
+    }
+
+    function testSystemDepositRepaysDebtBeforeFundingReserve() public {
+        system.setDebt(address(guard), 3 wei);
+        system.depositTo{value: 2 wei}(address(guard));
+        assertEq(system.debt(address(guard)), 1 wei);
+        assertEq(system.reserves(address(guard)), 0);
+        vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(guard)));
+        system.dispatch(guard, priceLog(90, 1));
+        system.depositTo{value: 4 wei}(address(guard));
+        assertEq(system.debt(address(guard)), 0);
+        assertEq(system.reserves(address(guard)), 3 wei);
+        assertEq(address(guard).balance, 1 wei);
+        system.dispatch(guard, priceLog(90, 1));
+        assertEq(guard.lastSeq(), 1);
     }
 
     function testCallbackDebtUsesNativeBalanceAndLeavesEscrowUntouched() public {
@@ -599,17 +700,27 @@ contract QuoteGuardTest is Fixture {
         vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(book)));
         deliver(callbackLog);
         assertEq(book.baseToken().balanceOf(address(book)), 2);
-        (bool funded,) = address(book).call{value: 2 wei + proxy.DELIVERY_FEE()}("");
+        (bool funded,) = address(book).call{value: 2 wei}("");
         assertTrue(funded);
+        vm.expectRevert(QuoteBook.NotOwner.selector);
+        book.coverDebt();
+        vm.prank(BOOK_OWNER);
         book.coverDebt();
         assertEq(proxy.debt(address(book)), 0);
+        uint256 fee = proxy.DELIVERY_FEE();
+        proxy.setDebt(address(book), fee);
+        proxy.depositTo{value: 3 * fee}(address(book));
+        assertEq(proxy.debt(address(book)), 0);
+        assertEq(proxy.reserves(address(book)), 2 * fee);
         deliver(callbackLog);
+        assertEq(proxy.reserves(address(book)), fee);
+        assertEq(address(book).balance, 0);
         assertEq(book.baseToken().balanceOf(address(book)), 0);
     }
 
     function testOnlyVendorCanCharge() public {
         vm.deal(address(book), 1 wei);
-        vm.expectRevert(bytes("Authorized sender only"));
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, address(this), PROXY));
         book.pay(1 wei);
         vm.prank(PROXY);
         book.pay(1 wei);
@@ -630,7 +741,8 @@ contract QuoteGuardGasTest is Fixture {
     function testGasReactEightBreachedOrders() public {
         IReactive.LogRecord memory log = priceLog(80, 1);
         vm.recordLogs();
-        mirror.react(log);
+        vm.prank(SYSTEM_ADDRESS);
+        guard.react(log);
         uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("reactEight");
         assertEq(vm.getRecordedLogs().length, 16);
         emit log_named_uint("react() eight breached orders, callee gas", gasUsed);
@@ -639,42 +751,42 @@ contract QuoteGuardGasTest is Fixture {
 
     function testGasCancelCallback() public {
         vm.prank(PROXY);
-        book.cancel(RVM_ID, 1, 1, 80, 1, ORIGIN_HASH);
+        book.cancel(address(guard), 1, 1, 80, 1, ORIGIN_HASH);
         uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("cancel");
         emit log_named_uint("cancel() callback, callee gas", gasUsed);
-        assertLt(gasUsed, mirror.CALLBACK_GAS());
+        assertLt(gasUsed, guard.CALLBACK_GAS());
     }
 
     function testGasRepriceCallback() public {
         vm.prank(PROXY);
-        book.reprice(RVM_ID, 8, 1, 80, 1, ORIGIN_HASH);
+        book.reprice(address(guard), 8, 1, 80, 1, ORIGIN_HASH);
         uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("reprice");
         emit log_named_uint("reprice() callback, callee gas", gasUsed);
-        assertLt(gasUsed, mirror.CALLBACK_GAS());
+        assertLt(gasUsed, guard.CALLBACK_GAS());
     }
 
     function testGasAcknowledgeCallback() public {
         vm.prank(PROXY);
-        book.acknowledge(RVM_ID, 1);
+        book.acknowledge(address(guard), 1);
         uint256 gasUsed = GasSnapshotVm(address(vm)).snapshotGasLastFrame("acknowledge");
         emit log_named_uint("acknowledge() callback, callee gas", gasUsed);
-        assertLt(gasUsed, mirror.ACK_GAS());
+        assertLt(gasUsed, guard.ACK_GAS());
     }
 }
 
 contract ProtectionHandler is Test {
     QuoteBook private book;
     address private proxy;
-    address private rvmId;
+    address private guard;
     address private taker;
     uint256 public sequence;
     uint256 public staleFills;
     uint256 public completed;
 
-    constructor(QuoteBook quoteBook, address proxyAddress, address reactiveDeployer, address trader) {
+    constructor(QuoteBook quoteBook, address proxyAddress, address reactiveContract, address trader) {
         book = quoteBook;
         proxy = proxyAddress;
-        rvmId = reactiveDeployer;
+        guard = reactiveContract;
         taker = trader;
         book.baseToken().claim();
         book.quoteToken().claim();
@@ -689,8 +801,8 @@ contract ProtectionHandler is Test {
         uint256 id = book.place(bid, stale, quantity, 0, reprice);
         ++sequence;
         vm.prank(proxy);
-        if (reprice) book.reprice(rvmId, id, 1, ref, sequence, bytes32(sequence));
-        else book.cancel(rvmId, id, 1, ref, sequence, bytes32(sequence));
+        if (reprice) book.reprice(guard, id, 1, ref, sequence, bytes32(sequence));
+        else book.cancel(guard, id, 1, ref, sequence, bytes32(sequence));
         QuoteBook.Order memory order = book.getOrder(id);
         assertEq(order.referenceSeq, sequence);
         vm.prank(taker);
@@ -709,7 +821,7 @@ contract QuoteGuardInvariantTest is Fixture {
 
     function setUp() public override {
         super.setUp();
-        handler = new ProtectionHandler(book, PROXY, RVM_ID, TAKER);
+        handler = new ProtectionHandler(book, PROXY, address(guard), TAKER);
         allowMaker(address(handler));
         targetContract(address(handler));
     }

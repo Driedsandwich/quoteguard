@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity ^0.8.29;
 
-import {AbstractCallback} from "reactive-lib/abstract-base/AbstractCallback.sol";
+import {AbstractCallback} from "@reactive/src/base/AbstractCallback.sol";
+import {IPayable} from "@reactive/src/interfaces/IPayable.sol";
 import {DemoToken} from "./DemoAsset.sol";
 import {QuoteMath} from "./QuoteMath.sol";
 
@@ -40,6 +41,7 @@ contract QuoteBook is AbstractCallback {
     }
 
     error ZeroProxy();
+    error ZeroReactive();
     error NotOwner();
     error MakerNotAllowed();
     error MakerLimitReached();
@@ -90,8 +92,9 @@ contract QuoteBook is AbstractCallback {
     mapping(address => uint8) public makerOpenCount;
     mapping(address => uint256) public lastAppliedBlock;
 
-    constructor(address callbackProxy) payable AbstractCallback(callbackProxy) {
-        if (callbackProxy == address(0)) revert ZeroProxy();
+    constructor(IPayable proxy_, address reactive_) payable AbstractCallback(proxy_, reactive_) {
+        if (address(proxy_) == address(0)) revert ZeroProxy();
+        if (reactive_ == address(0)) revert ZeroReactive();
         owner = msg.sender;
         baseToken = new DemoToken("QuoteGuard Base", "QBASE");
         quoteToken = new DemoToken("QuoteGuard Quote", "QQUOTE");
@@ -115,8 +118,9 @@ contract QuoteBook is AbstractCallback {
         return makerOrderIds[maker][index];
     }
 
-    function reactiveDeployer() external view returns (address) {
-        return rvm_id;
+    function coverDebt() external {
+        if (msg.sender != owner) revert NotOwner();
+        _coverDebt();
     }
 
     function place(bool isBid, uint128 price, uint128 quantity, uint16 limitBps, bool autoReprice)
@@ -126,7 +130,7 @@ contract QuoteBook is AbstractCallback {
         return _place(isBid, price, quantity, limitBps, autoReprice, false);
     }
 
-    /// @notice Requests an acknowledgement if ReactVM sees this order open without an immediate breach.
+    /// @notice Requests an acknowledgement if the guard sees this order open without an immediate breach.
     function placeWithAcknowledgement(bool isBid, uint128 price, uint128 quantity, uint16 limitBps, bool autoReprice)
         external
         returns (uint256 id)
@@ -195,7 +199,7 @@ contract QuoteBook is AbstractCallback {
     }
 
     /// @notice Confirms delivery of an order's opt-in acknowledgement. Fills can occur before confirmation.
-    function acknowledge(address rvmId, uint256 id) external authorizedSenderOnly rvmIdOnly(rvmId) {
+    function acknowledge(address reactive_, uint256 id) external onlyServiceProvider onlyCallbackSender(reactive_) {
         Order storage order = orders[id];
         if (order.status != Status.Open || order.mirrored) return;
         order.mirrored = true;
@@ -203,24 +207,24 @@ contract QuoteBook is AbstractCallback {
     }
 
     function cancel(
-        address rvmId,
+        address reactive_,
         uint256 id,
         uint64 revision,
         uint128 referencePrice,
         uint256 seq,
         bytes32 originTxHash
-    ) external authorizedSenderOnly rvmIdOnly(rvmId) {
+    ) external onlyServiceProvider onlyCallbackSender(reactive_) {
         _protect(id, revision, referencePrice, seq, originTxHash, Action.Cancel);
     }
 
     function reprice(
-        address rvmId,
+        address reactive_,
         uint256 id,
         uint64 revision,
         uint128 referencePrice,
         uint256 seq,
         bytes32 originTxHash
-    ) external authorizedSenderOnly rvmIdOnly(rvmId) {
+    ) external onlyServiceProvider onlyCallbackSender(reactive_) {
         _protect(id, revision, referencePrice, seq, originTxHash, Action.Reprice);
     }
 

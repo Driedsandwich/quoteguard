@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity ^0.8.29;
 
 /// @notice A scripted reference pool with integer quote units per base unit.
 contract PricePool {
