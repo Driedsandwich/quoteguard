@@ -2,6 +2,22 @@
 
 A resting limit order gives a taker the option to trade at the previous quote. When a reference venue moves, a maker with a stale bid can overpay and a maker with a stale ask can sell too cheaply. QuoteGuard watches a scripted reference pool on Base Sepolia and applies each maker’s cancellation or repricing rule to their collateralized order on Unichain Sepolia. The maker places the order and chooses the threshold once. Reactive Omni relays price moves and the resulting protection calls.
 
+## Testnet run
+
+One live session on 2026-11-29 UTC: the scripted reference price on Base Sepolia moved five times, the guard on Lasna reacted, and the cancel callback applied to the maker's resting order on Unichain Sepolia in 4 of the 5 attempts. In the fifth attempt the matching Unichain `Protection` log timed out and the Lasna reaction log could not be read, so no protection is claimed for it. Sample from run 1 (a sell order, reference price 100 to 125):
+
+| Step | Chain | Transaction |
+| --- | --- | --- |
+| Price update | Base Sepolia | `0x54420ba5…e624` |
+| Guard reaction | Lasna | `0x41558f45…13fb` |
+| Applied `cancel` callback | Unichain Sepolia | `0x5d5358db…a5e5` |
+
+Across the four successful attempts the median from the Base `Price` log to the applied cancel was 2229 ms (p95 2394 ms, n = 4), measured by the script's own clock. Some cross-chain differences are negative because chain clocks differ and observation order varies, and the report keeps them. This is one session and not a distribution. The race run (taker fill against the protection) was not run, so the table in "Record the latency and race" stays unmeasured.
+
+Records: [`deployments/DEMO_RUN_2026-11-30.md`](deployments/DEMO_RUN_2026-11-30.md) (contract addresses, all five runs with full hashes), [`deployments/latency-2026-11-30.json`](deployments/latency-2026-11-30.json) (raw samples) and [`deployments/lasna-omni.json`](deployments/lasna-omni.json) (deployment transactions).
+
+Demo video: https://youtu.be/sAjM5woCnaU
+
 ## Why Reactive Omni
 
 The trigger and the trade live on different chains. The Unichain order book cannot subscribe to Base events or initiate a transaction when they arrive. A cron job would still need a process to poll the chains and a funded signer to submit transactions. An external keeper or bot can implement comparable cross-chain logic, but it would have to host the price watcher and be trusted to submit the maker’s protective writes. QuoteGuard puts the subscription, per-order calculation, and callback construction in a Reactive contract and validates the delivered action on the book. A maker needs no off-chain signer or service to keep protection running after placement. The Node scripts send demo inputs and observe or race the result. They never issue a protection callback. The relay needs funding and timely delivery. There is no speed claim against an external bot.
@@ -158,4 +174,4 @@ Configure an MCP client with `node` as the command and the absolute path to `app
 - Debt, RPC outages, network reordering, and reorganizations can disrupt protection or observation. Tests model debt and message ordering. The script observes early inclusion and checks block hashes at observation time. Later reorgs can invalidate observations. The contract cannot force redelivery of a missed callback.
 - The demo uses a single scripted price updater. Only owner-approved makers can place orders and each can occupy two of eight slots. Anyone can claim demo tokens or take an open order. Trusted makers can still cycle placements and cancellations to generate Lasna reaction work and spend native balance through opt-in ACKs. The owner can revoke placement permission. Ordinary placements skip the ACK callback, and an opt-in placement that immediately needs protection also skips it. The book supports whole-order fills.
 - The Lasna reaction has a 900,000 gas cap. ACK and protection each request a 1,000,000 gas callback cap, above the 100,000 minimum. Per the economy documentation cited in the supplied deployment review, the cap is reduced by relay overhead before forwarding gas to the destination, and billing uses gas consumed during execution. Live overhead and multi-callback throughput are unverified.
-- No testnet deployment, transaction, live protection rate, public submission URL, or demo recording accompanies this repository. After a live run, attach the public repo, the three addresses, a sample’s Base and Unichain transaction hashes, the Lasna hash if observed, and the race report. In a video under three minutes, show the order and threshold, the price move, the correlated applied cancel, then the measured table and one case where the taker wins or timing evidence is incomplete. Publish the new QuoteGuard work as the submission and list the supplied scaffold and pinned library as dependencies.
+- A testnet deployment and one latency session (5 attempts, 4 applied cancels) are recorded in `deployments/`, with addresses, transaction hashes and a demo video linked under Testnet run. No race run is recorded, so there is no protected rate, and the Lasna reaction log was unavailable in the fifth attempt. In a video under three minutes, show the order and threshold, the price move, the correlated applied cancel, then the measured table and one case where the taker wins or timing evidence is incomplete. Publish the new QuoteGuard work as the submission and list the supplied scaffold and pinned library as dependencies.
