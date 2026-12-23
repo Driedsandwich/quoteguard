@@ -18,13 +18,13 @@ async function readResult(read: () => Promise<unknown>) {
 
 server.registerTool('orders', {
   description: 'Read a maker’s orders, the Base Sepolia reference, and the adverse-deviation decision.',
-  inputSchema: { maker: makerInput, limit: limitInput.optional(), offset: z.number().int().min(0).max(1_000_000).optional() },
+  inputSchema: z.object({ maker: makerInput, limit: limitInput.optional(), offset: z.number().int().min(0).max(1_000_000).optional() }).strict(),
   annotations: { readOnlyHint: true },
 }, ({ maker, limit, offset }) => readResult(() => orders(makerAddress(maker), limit ?? 20, offset)));
 
 server.registerTool('last_protections', {
   description: 'Read recent applied protections since a bounded lookback from the maker’s last protection block.',
-  inputSchema: { maker: makerInput, limit: limitInput.optional(), lookbackBlocks: z.number().int().min(1).max(5_000).optional() },
+  inputSchema: z.object({ maker: makerInput, limit: limitInput.optional(), lookbackBlocks: z.number().int().min(1).max(5_000).optional() }).strict(),
   annotations: { readOnlyHint: true },
 }, ({ maker, limit, lookbackBlocks }) => readResult(() => lastProtections(makerAddress(maker), limit ?? 10, lookbackBlocks ?? 2_000)));
 
