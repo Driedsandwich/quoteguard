@@ -84,6 +84,14 @@ Install the dependencies above and make `forge`, `cast`, and `jq` available. Exp
 
 Set positive decimal wei amounts for `REACTIVE_INITIAL_WEI` in lREACT and `BOOK_INITIAL_WEI` in Unichain Sepolia ETH. The script confirms each transaction before proceeding. It uses `forge create --broadcast` to deploy the pool on Base, the reactive guard on Lasna, and the book on Unichain with the configured proxy and the guard’s address. It then uses `cast send` to bind the book with the guard owner’s one-time `setBook` and to deposit both reserves. The price subscription is registered during guard deployment and the order subscription during `setBook`. The Lasna transactions use a default gas price of 100 gwei, which can be overridden with `LASNA_GAS_PRICE`.
 
+The repository ships the record of its own deployment, and the script stops if that file exists. Before your first deployment only, move it aside:
+
+```sh
+mv -n deployments/lasna-omni.json deployments/lasna-omni.recorded.json
+```
+
+Then deploy:
+
 ```sh
 bash script/deploy-omni.sh
 export PRICE_POOL_ADDRESS="$(jq -er .addresses.pricePool deployments/lasna-omni.json)"
